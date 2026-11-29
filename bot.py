@@ -1,6 +1,7 @@
 
 import os
 import io
+import re
 import json
 import time
 import uuid
@@ -9,13 +10,21 @@ import zipfile
 import logging
 import asyncio
 import datetime
+import urllib.parse
 import urllib.request
 import urllib.error
+from xml.sax.saxutils import escape as xml_escape
 
-from telegram import Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
+    ConversationHandler,
     MessageHandler,
     ContextTypes,
     filters,
@@ -120,7 +129,7 @@ def github_request(method, endpoint, data=None):
         ) from error
 
 
-def upload_to_github(path, content):
+def upload_to_github(path, content, message=None):
     encoded = base64.b64encode(content).decode("ascii")
 
     endpoint = (
@@ -132,7 +141,7 @@ def upload_to_github(path, content):
         "PUT",
         endpoint,
         {
-            "message": f"Upload APK build input: {path}",
+            "message": message or f"Upload APK build input: {path}",
             "content": encoded,
             "branch": GITHUB_BRANCH,
         },
@@ -279,7 +288,9 @@ def _pending_path(job_id):
     return f"{PENDING_DIR}/{job_id}.json"
 
 
-def save_pending_delivery(job_id, chat_id, filename, dispatch_epoch):
+def save_pending_delivery(
+    job_id, chat_id, filename, dispatch_epoch, app_name=None
+):
     """Record a pending APK delivery in the repo so it survives a
     bot restart (see PENDING_DIR note above)."""
     payload = {
@@ -287,6 +298,7 @@ def save_pending_delivery(job_id, chat_id, filename, dispatch_epoch):
         "chat_id": chat_id,
         "filename": filename,
         "dispatch_epoch": dispatch_epoch,
+        "app_name": app_name,
     }
 
     encoded = base64.b64encode(
@@ -385,6 +397,7 @@ def list_pending_deliveries():
                     "chat_id": payload["chat_id"],
                     "filename": payload.get("filename", "website.html"),
                     "dispatch_epoch": float(payload["dispatch_epoch"]),
+                    "app_name": payload.get("app_name"),
                 }
             )
         except Exception:
@@ -409,7 +422,9 @@ def extract_apk(zip_bytes):
     return None
 
 
-async def deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch):
+async def deliver_apk(
+    bot, chat_id, job_id, filename, dispatch_epoch, app_name=None
+):
     """Watch the dispatched build and send the finished APK back to
     the same Telegram chat. Runs as a background task; every failure
     is reported to the user with the GitHub Actions link as fallback
@@ -568,23 +583,32 @@ async def deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch):
             )
             return
 
-        base_name = os.path.splitext(filename)[0]
+        # The delivered file carries the app name the user chose
+        # when there is one; otherwise it is named after the
+        # uploaded file, as before.
+        base_source = app_name or os.path.splitext(filename)[0]
         base_name = "".join(
             char if char.isalnum() or char in "-_" else "_"
-            for char in base_name
+            for char in base_source
         ).strip("_") or "app"
         apk_filename = f"{base_name}.apk"
+
+        caption = "📱 Your APK is ready!\n"
+
+        if app_name:
+            caption += f"🏷️ App: {app_name}\n"
+
+        caption += (
+            f"🆔 Build ID: {job_id}\n\n"
+            "👑 AJMEER KHAN HACKER KING"
+        )
 
         # 8. Send the APK directly in this chat.
         await bot.send_document(
             chat_id=chat_id,
             document=io.BytesIO(apk_bytes),
             filename=apk_filename,
-            caption=(
-                "📱 Your APK is ready!\n"
-                f"🆔 Build ID: {job_id}\n\n"
-                "👑 AJMEER KHAN HACKER KING"
-            ),
+            caption=caption,
         )
 
         await bot.send_message(
@@ -611,11 +635,16 @@ async def deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch):
             logger.exception("Could not send APK delivery failure notice")
 
 
-async def deliver_and_cleanup(bot, chat_id, job_id, filename, dispatch_epoch):
+async def deliver_and_cleanup(
+    bot, chat_id, job_id, filename, dispatch_epoch, app_name=None
+):
     """Deliver the APK, then remove its pending-delivery record so
     a later restart does not deliver it a second time."""
     try:
-        await deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch)
+        await deliver_apk(
+            bot, chat_id, job_id, filename, dispatch_epoch,
+            app_name=app_name,
+        )
     finally:
         try:
             await asyncio.to_thread(delete_pending_delivery, job_id)
@@ -647,6 +676,7 @@ async def recover_pending_deliveries(application):
                 job["job_id"],
                 job["filename"],
                 job["dispatch_epoch"],
+                app_name=job.get("app_name"),
             )
         )
         _BACKGROUND_TASKS.add(task)
@@ -695,11 +725,250 @@ def validate_zip(data):
         raise ValueError("Invalid ZIP file.") from error
 
 
+# ==========================================
+# Branding conversation (name + logo) and
+# project / URL intake helpers
+# ==========================================
+
+# Conversation states for the build flow: the user sends a file or
+# a website link, then answers two questions (app name, logo), and
+# only then is anything uploaded to GitHub. All state lives in
+# context.user_data, so a bot restart mid-conversation only loses
+# the conversation itself — never a half-submitted build.
+ASK_NAME, ASK_LOGO = range(2)
+
+URL_PATTERN = re.compile(r"^https?://\S+$", re.IGNORECASE)
+
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+
+APP_NAME_MAX_LENGTH = 40
+
+# Folder names that commonly hold the web root of a project ZIP.
+_PREFERRED_WEB_DIRS = (
+    "public",
+    "htdocs",
+    "www",
+    "web",
+    "dist",
+    "build",
+    "templates",
+    "static",
+    "site",
+    "frontend",
+)
+
+
+def sanitize_app_name(raw):
+    """Clean a user-supplied app name: collapse all whitespace to
+    single spaces, strip control characters, cap the length.
+    Returns "" when nothing usable remains."""
+    if not raw:
+        return ""
+
+    name = " ".join(str(raw).split())
+    name = "".join(
+        char for char in name if ord(char) >= 0x20 and ord(char) != 0x7F
+    )
+
+    return name[:APP_NAME_MAX_LENGTH].strip()
+
+
+def extract_url(text):
+    """Return the URL when a message is exactly one http/https
+    website link with a real host, else None."""
+    if not text:
+        return None
+
+    candidate = text.strip()
+
+    if not URL_PATTERN.match(candidate):
+        return None
+
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except ValueError:
+        return None
+
+    if parsed.scheme not in ("http", "https"):
+        return None
+
+    host = parsed.netloc.split("@")[-1].split(":")[0]
+
+    if not host or ("." not in host and host != "localhost"):
+        return None
+
+    return candidate
+
+
+def _clean_archive_names(names):
+    cleaned = []
+
+    for raw in names:
+        name = raw.replace("\\", "/")
+
+        while name.startswith("./"):
+            name = name[2:]
+
+        name = name.lstrip("/")
+
+        if not name or name.endswith("/"):
+            continue
+
+        if name.split("/")[0] == "__MACOSX":
+            continue
+
+        cleaned.append(name)
+
+    return cleaned
+
+
+def detect_project(names):
+    """Classify a project from its file listing.
+
+    Returns (project_type, web_root, has_web):
+      * project_type: "static", "php", "node", "python", "mixed"
+        or "empty" — marker based (package.json -> node,
+        requirements.txt/*.py -> python, *.php -> php).
+      * web_root: the folder ("" for the archive root) holding the
+        site entry page, or None when there is no web content.
+      * has_web: True when the project has any HTML/PHP content
+        that can sensibly be shown in the app's WebView.
+    """
+    files = _clean_archive_names(names)
+
+    if not files:
+        return "empty", None, False
+
+    lower = [name.lower() for name in files]
+    basenames = [name.rsplit("/", 1)[-1] for name in lower]
+
+    web_indexes = [
+        i
+        for i, name in enumerate(lower)
+        if name.endswith((".html", ".htm", ".php"))
+    ]
+    has_web = bool(web_indexes)
+
+    has_node = "package.json" in basenames
+    has_python = "requirements.txt" in basenames or any(
+        name.endswith(".py") for name in lower
+    )
+    has_php = any(name.endswith(".php") for name in lower)
+
+    web_root = None
+
+    if has_web:
+        def dirname(index):
+            name = lower[index]
+            return name.rsplit("/", 1)[0] if "/" in name else ""
+
+        index_dirs = {
+            dirname(i)
+            for i in web_indexes
+            if basenames[i] in ("index.html", "index.htm", "index.php")
+        }
+
+        if index_dirs:
+            def rank(folder):
+                depth = 0 if folder == "" else folder.count("/") + 1
+                leaf = folder.rsplit("/", 1)[-1] if folder else ""
+                pref = (
+                    _PREFERRED_WEB_DIRS.index(leaf)
+                    if leaf in _PREFERRED_WEB_DIRS
+                    else len(_PREFERRED_WEB_DIRS)
+                )
+                return (depth, pref, folder)
+
+            web_root = sorted(index_dirs, key=rank)[0]
+        else:
+            counts = {}
+
+            for i in web_indexes:
+                folder = dirname(i)
+                counts[folder] = counts.get(folder, 0) + 1
+
+            def rank2(item):
+                folder, count = item
+                depth = 0 if folder == "" else folder.count("/") + 1
+                return (-count, depth, folder)
+
+            web_root = sorted(counts.items(), key=rank2)[0][0]
+
+    if has_node and has_python:
+        project_type = "mixed"
+    elif has_node:
+        project_type = "node"
+    elif has_python:
+        project_type = "python"
+    elif has_php:
+        project_type = "php"
+    elif has_web:
+        project_type = "static"
+    else:
+        project_type = "empty"
+
+    return project_type, web_root, has_web
+
+
+def detect_zip_project(data):
+    """detect_project() for the bytes of a ZIP archive."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = [
+            item.filename
+            for item in archive.infolist()
+            if not item.is_dir()
+        ]
+
+    return detect_project(names)
+
+
+def build_placeholder_html(url, app_name):
+    """Tiny bundled page for URL-mode builds. The workflow patches
+    MainActivity to open the URL directly; this page is only a
+    fallback that redirects there."""
+    safe_url = xml_escape(url, {'"': "&quot;"})
+    safe_name = xml_escape(app_name or "App")
+
+    html = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        f"<meta http-equiv='refresh' content='0; url={safe_url}'>"
+        "<meta name='viewport' "
+        "content='width=device-width, initial-scale=1'>"
+        f"<title>{safe_name}</title></head>"
+        f"<body><p>Opening <a href='{safe_url}'>"
+        f"{safe_name}</a>...</p></body></html>"
+    )
+
+    return html.encode("utf-8")
+
+
+def server_only_message(filename, project_type):
+    return (
+        "⚠️ YE PROJECT STANDALONE APP NAHI BAN SAKTA\n\n"
+        f"📁 File: {filename}\n"
+        f"🔍 Detected: {project_type} (server project)\n\n"
+        "Ye project ek server par chalta hai — phone ke andar "
+        "server code (Python/Node backend) run nahi hota, is liye "
+        "iska APK khaali/broken banta. Main aap ko kharab APK nahi "
+        "doon ga.\n\n"
+        "✅ Hal:\n"
+        "• Agar is project ki website kahin host hai, to us ka "
+        "LINK yahin bhejen — bot usi ka APK bana de ga.\n"
+        "• Ya project ka frontend (HTML/CSS/JS) alag ZIP mein "
+        "bhejen.\n\n"
+        "👑 AJMEER KHAN HACKER KING"
+    )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🚀 AJMEER KHAN HACKER KING\n\n"
         "Welcome to Automatic APK Builder!\n\n"
-        "📤 Send an HTML, PHP or ZIP project.\n"
+        "📤 Send an HTML, PHP or ZIP project — kisi bhi type ka "
+        "project ZIP (HTML, PHP, Python, Node.js...).\n"
+        "🔗 Ya kisi website ka LINK bhejen — us ka APK ban jaye "
+        "ga.\n"
+        "🏷️ Phir bot aap se app ka NAAM aur LOGO pooche ga.\n"
         "⚙️ GitHub Actions will build your APK.\n\n"
         "Commands:\n"
         "/start - Start bot\n"
@@ -714,11 +983,16 @@ async def help_command(
 ):
     await update.message.reply_text(
         "📱 APK BUILDER HELP\n\n"
-        "Supported files:\n"
-        "• .html\n"
-        "• .php\n"
-        "• .zip\n\n"
-        "For a ZIP project, include index.html.\n"
+        "Supported:\n"
+        "• .html / .php files\n"
+        "• .zip — any project (HTML, PHP, Python, Node.js...)\n"
+        "• Website link (https://...)\n\n"
+        "Flow: file/link bhejen → app ka naam bhejen → logo "
+        "bhejen (ya Skip) → APK isi chat mein mil jaye ga.\n\n"
+        "Note: jo project sirf server par chalta hai (sirf "
+        "Python/Node backend, koi web page nahi) us ka standalone "
+        "APK nahi ban sakta — bot waisa project pehchan kar aap ko "
+        "wazeh bata de ga.\n"
         "PHP needs a hosted PHP server to execute.\n\n"
         "Maximum upload: 20 MB."
     )
@@ -730,29 +1004,36 @@ async def apk_command(
 ):
     await update.message.reply_text(
         "⚡ AUTOMATIC APK BUILDER\n\n"
-        "1. Upload your website file.\n"
-        "2. Wait here while GitHub Actions builds.\n"
-        "3. The finished APK is sent back to you in this chat.\n"
-        "4. Download it and install.\n\n"
-        "Supported: HTML / PHP / ZIP."
+        "1. Upload your project file — ya website ka link bhejen.\n"
+        "2. Bot aap se app ka naam pooche ga — apni marzi ka naam "
+        "den.\n"
+        "3. Phir logo bhejen (ya Skip kar den) — wahi logo app ka "
+        "icon bane ga.\n"
+        "4. Wait here while GitHub Actions builds.\n"
+        "5. The finished APK is sent back to you in this chat.\n"
+        "6. Download it and install.\n\n"
+        "Supported: HTML / PHP / any project ZIP / website link."
     )
 
 
-async def process_file(
+async def receive_file(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
+    """Conversation entry point: the user sends a project file.
+    The file is validated and downloaded, but NOT uploaded to
+    GitHub yet — first the bot asks for the app name and logo."""
     user = update.effective_user
     message = update.message
 
     if not authorized(user.id):
         await message.reply_text("⛔ You are not authorized.")
-        return
+        return ConversationHandler.END
 
     document = message.document
 
     if not document:
-        return
+        return ConversationHandler.END
 
     filename = document.file_name or "website.html"
     extension = os.path.splitext(filename)[1].lower()
@@ -760,13 +1041,13 @@ async def process_file(
     if extension not in (".html", ".php", ".zip"):
         await message.reply_text(
             "❌ Unsupported file.\n"
-            "Upload HTML, PHP or ZIP."
+            "Upload HTML, PHP or ZIP — ya website ka link bhejen."
         )
-        return
+        return ConversationHandler.END
 
     if document.file_size and document.file_size > MAX_FILE_SIZE:
         await message.reply_text("❌ Maximum file size is 20 MB.")
-        return
+        return ConversationHandler.END
 
     status = await message.reply_text(
         "⏳ Downloading your project..."
@@ -783,20 +1064,380 @@ async def process_file(
 
         if extension == ".zip":
             validate_zip(data)
+            project_type, web_root, has_web = detect_zip_project(
+                data
+            )
+        else:
+            project_type, web_root, has_web = detect_project(
+                [filename]
+            )
 
-        job_id = uuid.uuid4().hex[:12]
+        if not has_web:
+            await status.edit_text(
+                server_only_message(filename, project_type)
+            )
+            return ConversationHandler.END
 
-        safe_extension = extension
-        archive_path = f"builds/{job_id}{safe_extension}"
+        context.user_data["build_job"] = {
+            "mode": "files",
+            "data": data,
+            "filename": filename,
+            "extension": extension,
+            "project_type": project_type,
+            "web_root": web_root,
+            "logo_attempts": 0,
+        }
 
         await status.edit_text(
-            "📤 Uploading project to GitHub..."
+            f"✅ File mil gayi: {filename}\n"
+            f"🔍 Project type: {project_type}\n\n"
+            "📝 Ab apni app ka NAAM bhejen — jo naam aap likhen "
+            "ge, app ka wahi naam hoga."
         )
 
+        return ASK_NAME
+
+    except ValueError as error:
+        await status.edit_text(f"❌ {error}")
+        return ConversationHandler.END
+
+    except Exception as error:
+        logger.exception("Project download failed")
+
+        await status.edit_text(
+            "❌ DOWNLOAD FAILED\n\n"
+            f"Reason: {str(error)[:700]}"
+        )
+        return ConversationHandler.END
+
+
+async def receive_url(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """Conversation entry point: the user sends a website link.
+    The built APK will open that URL directly."""
+    user = update.effective_user
+    message = update.message
+
+    if not authorized(user.id):
+        await message.reply_text("⛔ You are not authorized.")
+        return ConversationHandler.END
+
+    url = extract_url(message.text or "")
+
+    if not url:
+        await message.reply_text(
+            "⚠️ Ye sahi website link nahi laga.\n"
+            "Poora link bhejen, masalan: https://example.com\n"
+            "Ya apni project file (HTML/PHP/ZIP) bhejen."
+        )
+        return ConversationHandler.END
+
+    context.user_data["build_job"] = {
+        "mode": "url",
+        "url": url,
+        "filename": "website.html",
+        "extension": ".html",
+        "project_type": "website-url",
+        "web_root": None,
+        "logo_attempts": 0,
+    }
+
+    await message.reply_text(
+        f"🔗 Website mil gayi: {url}\n\n"
+        "📝 Ab apni app ka NAAM bhejen — jo naam aap likhen ge, "
+        "app ka wahi naam hoga."
+    )
+
+    return ASK_NAME
+
+
+async def receive_name(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    job = context.user_data.get("build_job")
+
+    if not job:
+        await update.message.reply_text(
+            "⚠️ Session khatam ho gaya hai. Pehle apni file ya "
+            "website ka link bhejen."
+        )
+        return ConversationHandler.END
+
+    name = sanitize_app_name(update.message.text or "")
+
+    if not name:
+        await update.message.reply_text(
+            "⚠️ Naam khaali hai — app ka naam text mein likh kar "
+            "bhejen."
+        )
+        return ASK_NAME
+
+    job["app_name"] = name
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "⏭ Skip — bina logo ke",
+                    callback_data="skip_logo",
+                )
+            ]
+        ]
+    )
+
+    await update.message.reply_text(
+        f"✅ App name: {name}\n\n"
+        "🖼️ Ab apni app ka LOGO bhejen — photo ya image file. "
+        "Wahi logo app ka icon bane ga.\n"
+        "Logo na ho to Skip daba den — default icon lag jaye ga.",
+        reply_markup=keyboard,
+    )
+
+    return ASK_LOGO
+
+
+async def name_other(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    await update.message.reply_text(
+        "✍️ App ka naam text mein likh kar bhejen — masalan: "
+        "My Shop App"
+    )
+    return ASK_NAME
+
+
+async def _accept_logo(update, context, data):
+    job = context.user_data.get("build_job")
+
+    if job is None:
+        await update.effective_message.reply_text(
+            "⚠️ Session khatam ho gaya hai. File dobara bhejen."
+        )
+        return ConversationHandler.END
+
+    job["icon_data"] = data
+
+    return await finalize_build(update, context)
+
+
+async def receive_logo_photo(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    photo = update.message.photo[-1]
+
+    telegram_file = await context.bot.get_file(photo.file_id)
+    data = bytes(await telegram_file.download_as_bytearray())
+
+    if len(data) > MAX_FILE_SIZE:
+        await update.message.reply_text(
+            "❌ Logo 20 MB se chhota bhejen."
+        )
+        return ASK_LOGO
+
+    return await _accept_logo(update, context, data)
+
+
+async def receive_logo_document(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    document = update.message.document
+    filename = document.file_name or ""
+    extension = os.path.splitext(filename)[1].lower()
+    mime = document.mime_type or ""
+
+    if extension not in IMAGE_EXTENSIONS and not mime.startswith(
+        "image/"
+    ):
+        return await _logo_reject(update, context)
+
+    if document.file_size and document.file_size > MAX_FILE_SIZE:
+        await update.message.reply_text(
+            "❌ Logo 20 MB se chhota bhejen."
+        )
+        return ASK_LOGO
+
+    telegram_file = await context.bot.get_file(document.file_id)
+    data = bytes(await telegram_file.download_as_bytearray())
+
+    if len(data) > MAX_FILE_SIZE:
+        await update.message.reply_text(
+            "❌ Logo 20 MB se chhota bhejen."
+        )
+        return ASK_LOGO
+
+    return await _accept_logo(update, context, data)
+
+
+async def _logo_reject(update, context):
+    job = context.user_data.get("build_job")
+
+    if job is None:
+        await update.effective_message.reply_text(
+            "⚠️ Session khatam ho gaya hai. File dobara bhejen."
+        )
+        return ConversationHandler.END
+
+    job["logo_attempts"] = job.get("logo_attempts", 0) + 1
+
+    if job["logo_attempts"] >= 2:
+        await update.effective_message.reply_text(
+            "🖼️ Theek hai — default logo ke saath build ho raha "
+            "hai."
+        )
+        job["icon_data"] = None
+        return await finalize_build(update, context)
+
+    await update.effective_message.reply_text(
+        "⚠️ Ye image nahi hai. Logo ki photo ya image file "
+        "bhejen — ya ⏭ Skip daba den."
+    )
+    return ASK_LOGO
+
+
+async def logo_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    text = (update.message.text or "").strip().lower()
+
+    if text in ("skip", "no logo", "⏭ skip"):
+        return await skip_logo(update, context)
+
+    return await _logo_reject(update, context)
+
+
+async def logo_other(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    return await _logo_reject(update, context)
+
+
+async def skip_logo(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    job = context.user_data.get("build_job")
+
+    if job is None:
+        await update.effective_message.reply_text(
+            "⚠️ Session khatam ho gaya hai. File dobara bhejen."
+        )
+        return ConversationHandler.END
+
+    job["icon_data"] = None
+
+    return await finalize_build(update, context)
+
+
+async def skip_logo_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    await update.callback_query.answer()
+    return await skip_logo(update, context)
+
+
+async def cancel_build(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    context.user_data.pop("build_job", None)
+
+    await update.effective_message.reply_text(
+        "❌ Build cancel kar diya gaya.\n"
+        "Dobara shuru karne ke liye file ya website ka link "
+        "bhejen."
+    )
+
+    return ConversationHandler.END
+
+
+async def restart_start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    context.user_data.pop("build_job", None)
+    await start(update, context)
+    return ConversationHandler.END
+
+
+async def finalize_build(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """All inputs are collected (file/link + app name + logo or
+    skip). Only NOW does anything touch GitHub: upload the input,
+    the icon and the job config, then dispatch the build once and
+    record the pending delivery exactly as before."""
+    job = context.user_data.get("build_job")
+    message = update.effective_message
+    chat_id = update.effective_chat.id
+
+    if not job:
+        await message.reply_text(
+            "⚠️ Session khatam ho gaya hai. Pehle apni file ya "
+            "website ka link bhejen."
+        )
+        return ConversationHandler.END
+
+    app_name = job.get("app_name") or "My App"
+    job_id = uuid.uuid4().hex[:12]
+    mode = job.get("mode", "files")
+
+    if mode == "url":
+        archive_path = f"builds/{job_id}.html"
+        data = build_placeholder_html(job["url"], app_name)
+        source_filename = "website.html"
+    else:
+        archive_path = f"builds/{job_id}{job['extension']}"
+        data = job["data"]
+        source_filename = job["filename"]
+
+    icon_data = job.get("icon_data")
+    icon_path = f"builds/{job_id}.icon.png" if icon_data else None
+    config_path = f"builds/{job_id}.json"
+
+    config = {
+        "app_name": app_name,
+        "icon": icon_path,
+        "mode": mode,
+        "url": job.get("url"),
+        "project_type": job.get("project_type"),
+        "web_root": job.get("web_root") or None,
+        "source_filename": source_filename,
+    }
+
+    status = await message.reply_text(
+        "📤 Uploading project to GitHub..."
+    )
+
+    try:
         await asyncio.to_thread(
             upload_to_github,
             archive_path,
-            data
+            data,
+        )
+
+        if icon_data:
+            await asyncio.to_thread(
+                upload_to_github,
+                icon_path,
+                icon_data,
+                f"Upload APK logo: {icon_path}",
+            )
+
+        await asyncio.to_thread(
+            upload_to_github,
+            config_path,
+            json.dumps(config, ensure_ascii=False).encode("utf-8"),
+            f"Upload APK job config: {config_path}",
         )
 
         await status.edit_text(
@@ -818,7 +1459,8 @@ async def process_file(
         await status.edit_text(
             "✅ BUILD STARTED SUCCESSFULLY!\n\n"
             f"🆔 Build ID: {job_id}\n"
-            f"📁 File: {filename}\n\n"
+            f"🏷️ App name: {app_name}\n"
+            f"📁 Source: {source_filename}\n\n"
             "⚙️ Your APK is being compiled.\n"
             "📲 Build مکمل ہوتے ہی APK اسی چیٹ میں بھیج دیا جائے گا — "
             "بس یہیں انتظار کریں۔\n\n"
@@ -835,9 +1477,10 @@ async def process_file(
             await asyncio.to_thread(
                 save_pending_delivery,
                 job_id,
-                message.chat_id,
-                filename,
+                chat_id,
+                source_filename,
                 dispatch_epoch,
+                app_name,
             )
         except Exception:
             logger.exception("Could not record pending APK delivery")
@@ -847,10 +1490,11 @@ async def process_file(
         task = asyncio.create_task(
             deliver_and_cleanup(
                 context.bot,
-                message.chat_id,
+                chat_id,
                 job_id,
-                filename,
+                source_filename,
                 dispatch_epoch,
+                app_name=app_name,
             )
         )
         _BACKGROUND_TASKS.add(task)
@@ -863,6 +1507,40 @@ async def process_file(
             "❌ BUILD SUBMISSION FAILED\n\n"
             f"Reason: {str(error)[:700]}"
         )
+
+    finally:
+        context.user_data.pop("build_job", None)
+
+    return ConversationHandler.END
+
+
+async def stray_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """Text outside the build flow that is not a website link."""
+    if not authorized(update.effective_user.id):
+        return
+
+    await update.message.reply_text(
+        "👋 APK banane ke liye:\n"
+        "• Apni project file bhejen (HTML / PHP / ZIP), ya\n"
+        "• Kisi website ka link bhejen (https://...)\n\n"
+        "Phir bot aap se app ka naam aur logo pooche ga."
+    )
+
+
+async def stray_photo(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not authorized(update.effective_user.id):
+        return
+
+    await update.message.reply_text(
+        "🖼️ Logo baad mein manga jaye ga — pehle apni project "
+        "file ya website ka link bhejen."
+    )
 
 
 async def error_handler(
@@ -883,22 +1561,66 @@ def main():
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("apk", apk_command))
 
-    app.add_handler(
-        MessageHandler(
-            filters.Document.ALL,
-            process_file
-        )
+    build_conversation = ConversationHandler(
+        entry_points=[
+            CommandHandler("start", restart_start),
+            MessageHandler(filters.Document.ALL, receive_file),
+            MessageHandler(filters.Regex(URL_PATTERN), receive_url),
+        ],
+        states={
+            ASK_NAME: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_name,
+                ),
+                MessageHandler(
+                    filters.ALL & ~filters.COMMAND,
+                    name_other,
+                ),
+            ],
+            ASK_LOGO: [
+                CommandHandler("skip", skip_logo),
+                CallbackQueryHandler(
+                    skip_logo_callback,
+                    pattern=r"^skip_logo$",
+                ),
+                MessageHandler(filters.PHOTO, receive_logo_photo),
+                MessageHandler(
+                    filters.Document.ALL,
+                    receive_logo_document,
+                ),
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    logo_text,
+                ),
+                MessageHandler(
+                    filters.ALL & ~filters.COMMAND,
+                    logo_other,
+                ),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_build),
+            CommandHandler("start", restart_start),
+        ],
     )
+
+    app.add_handler(build_conversation)
+
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, stray_text)
+    )
+    app.add_handler(MessageHandler(filters.PHOTO, stray_photo))
 
     app.add_error_handler(error_handler)
 
     logger.info("Ajmeer APK Builder started.")
 
     app.run_polling()
+
 
 
 if __name__ == "__main__":
