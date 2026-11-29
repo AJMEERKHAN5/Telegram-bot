@@ -138,6 +138,13 @@ jobs:
           cp android-wrapper/app/src/main/java/com/ajmeer/apkbuilder/MainActivity.java \
             app/src/main/java/com/ajmeer/apkbuilder/
 
+      - name: Apply Branding (App Name, Icon, URL Mode)
+        env:
+          ARCHIVE_PATH: ${{ inputs.archive_path }}
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 tools/apply_branding.py "$ARCHIVE_PATH"
+
       - name: Build Debug APK
         run: |
           gradle --no-daemon assembleDebug --refresh-dependencies
