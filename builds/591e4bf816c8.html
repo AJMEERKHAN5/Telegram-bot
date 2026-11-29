@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MAFIA X HACKER VIP AVIATOR PREDICTOR</title>
+
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap" rel="stylesheet">
+
+<style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:'Share Tech Mono',monospace;}
+body{
+background:#000;
+height:100vh;
+overflow:hidden;
+display:flex;
+justify-content:center;
+align-items:center;
+color:#fff;
+}
+
+canvas#bg{
+position:fixed;
+top:0;left:0;
+width:100%;height:100%;
+z-index:-1;
+}
+
+/* LOGIN SCREEN */
+#loginBox{
+width:90%;
+max-width:420px;
+padding:25px;
+border:2px solid #ff0000;
+box-shadow:0 0 20px #ff0000;
+border-radius:10px;
+text-align:center;
+}
+
+#loginBox h1{
+color:#ff0000;
+font-size:32px;
+text-shadow:0 0 15px #ff0000;
+margin-bottom:20px;
+}
+
+#keyInput{
+width:100%;
+padding:12px;
+font-size:16px;
+border:2px solid #ff0000;
+border-radius:8px;
+background:transparent;
+color:#ff0000;
+outline:none;
+margin-bottom:15px;
+}
+
+#loginBox button{
+width:100%;
+padding:12px 0;
+margin-top:10px;
+font-size:18px;
+background:#ff0000;
+color:#000;
+border:none;
+border-radius:8px;
+cursor:pointer;
+transition:0.2s;
+}
+#loginBox button:hover{transform:scale(1.05);}
+
+#validKeyText{
+margin-top:10px;
+font-size:15px;
+color:#ff0000;
+text-shadow:0 0 10px #ff0000;
+}
+
+/* LOADING SCREEN */
+#loadingScreen{
+position:fixed;
+top:0;left:0;
+width:100%;height:100%;
+background:#000;
+display:none;
+justify-content:center;
+align-items:center;
+flex-direction:column;
+font-size:28px;
+color:#ff0000;
+text-shadow:0 0 10px #ff0000;
+z-index:5;
+}
+
+#progressBarOuter{
+width:80%;
+max-width:350px;
+height:10px;
+border:2px solid #ff0000;
+margin-top:15px;
+}
+#progressBarInner{
+width:0%;
+height:100%;
+background:#ff0000;
+}
+
+/* MAIN APP */
+#app{
+display:none;
+width:100%;
+text-align:center;
+}
+
+h2{
+font-size:32px;
+color:#ff0000;
+text-shadow:0 0 10px #ff0000,0 0 20px #ff0000;
+margin-bottom:25px;
+margin-top:20px;
+}
+
+.circle{
+width:200px;
+height:200px;
+margin:0 auto;
+border-radius:50%;
+border:3px solid #ff0000;
+display:flex;
+justify-content:center;
+align-items:center;
+font-size:40px;
+color:#fff;
+text-shadow:0 0 15px #ff0000;
+box-shadow:0 0 25px #ff0000, inset 0 0 25px #ff0000;
+margin-bottom:30px;
+}
+
+button{
+width:80%;
+padding:14px 0;
+margin:10px 0;
+font-size:18px;
+background:linear-gradient(90deg,#ff0000,#8b0000);
+border:none;
+border-radius:8px;
+color:#fff;
+cursor:pointer;
+transition:0.2s;
+box-shadow:0 0 15px rgba(255,0,0,0.7);
+}
+button:hover{
+transform:scale(1.05);
+box-shadow:0 0 20px rgba(255,0,0,1);
+}
+button:disabled{
+opacity:0.5;
+cursor:not-allowed;
+transform:none;
+box-shadow:none;
+}
+
+.buy{
+background:linear-gradient(90deg,#ff0000,#8b0000);
+box-shadow:0 0 15px rgba(255,0,0,0.7);
+}
+.buy:hover{
+box-shadow:0 0 20px rgba(255,0,0,1);
+}
+
+</style>
+</head>
+<body>
+
+<canvas id="bg"></canvas>
+
+<!-- LOGIN PAGE -->
+<div id="loginBox">
+<h1>MAFIA X HACKER VIP AVIATOR PREDICTOR</h1>
+
+<input id="keyInput" placeholder="Enter Access Key">
+
+<button id="loginBtn">LOGIN</button>
+<button id="genKeyBtn">GENERATE KEY</button>
+<button id="copyKeyBtn" disabled>COPY KEY</button>
+
+<div id="validKeyText"></div>
+</div>
+
+<!-- LOADING SCREEN -->
+<div id="loadingScreen">
+LOADING...
+<div id="progressBarOuter">
+<div id="progressBarInner"></div>
+</div>
+</div>
+
+<!-- MAIN PAGE -->
+<div id="app">
+<h2>MAFIA X HACKER VIP AVIATOR PREDICTOR</h2>
+<div class="circle" id="display">--</div>
+<button id="startBtn">START</button>
+<button class="buy" onclick="https://whatsapp.com/channel/0029VbCfJwSB4hdXxjKLNz1T">JOIN GROUP</button>
+</div>
+
+<script>
+/* PARTICLE BACKGROUND */
+(function(){
+const canvas=document.getElementById("bg");
+const ctx=canvas.getContext("2d");
+
+function resize(){
+canvas.width=innerWidth;
+canvas.height=innerHeight;
+}
+resize();
+addEventListener("resize",resize);
+
+const particles=[];
+for(let i=0;i<80;i++){
+particles.push({
+x:Math.random()*innerWidth,
+y:Math.random()*innerHeight,
+r:Math.random()*2+1,
+vx:(Math.random()*0.4)-0.2,
+vy:(Math.random()*0.4)-0.2,
+a:Math.random()*0.8+0.2
+});
+}
+
+function draw(){
+ctx.clearRect(0,0,canvas.width,canvas.height);
+for(let p of particles){
+p.x+=p.vx;
+p.y+=p.vy;
+
+if(p.x<0)p.x=canvas.width;
+if(p.x>canvas.width)p.x=0;
+if(p.y<0)p.y=canvas.height;
+if(p.y>canvas.height)p.y=0;
+
+ctx.beginPath();
+ctx.arc(p.x,p.y,p.r,0,Math.PI*2);
+ctx.fillStyle=`rgba(255,0,0,${p.a})`;
+ctx.fill();
+}
+requestAnimationFrame(draw);
+}
+draw();
+})();
+
+/* LOGIN + KEY SYSTEM */
+let generatedKey=null;
+
+document.getElementById("genKeyBtn").onclick=function(){
+const chars="ABCDEF0123456789";
+let key="";
+for(let i=0;i<16;i++){
+key+=chars[Math.floor(Math.random()*chars.length)];
+}
+generatedKey=key;
+document.getElementById("validKeyText").innerText="VALID KEY: "+key;
+document.getElementById("copyKeyBtn").disabled=false;
+};
+
+document.getElementById("copyKeyBtn").onclick=function(){
+navigator.clipboard.writeText(generatedKey);
+document.getElementById("keyInput").value=generatedKey;
+};
+
+document.getElementById("loginBtn").onclick=function(){
+const inp=document.getElementById("keyInput").value.trim();
+if(inp==="" || inp!==generatedKey) return;
+
+document.getElementById("loginBox").style.display="none";
+document.getElementById("loadingScreen").style.display="flex";
+
+let p=0;
+const bar=document.getElementById("progressBarInner");
+
+let interval=setInterval(()=>{
+p++;
+bar.style.width=p+"%";
+if(p>=100){
+clearInterval(interval);
+document.getElementById("loadingScreen").style.display="none";
+document.getElementById("app").style.display="block";
+}
+},35);
+};
+
+/* MULTIPLIER SYSTEM */
+const display=document.getElementById("display");
+const startBtn=document.getElementById("startBtn");
+
+function getTargetValue(){
+let r=Math.random();
+if(r<=0.8) return (Math.random()*0.9+1.1).toFixed(2);
+return (Math.random()*3+2).toFixed(2);
+}
+
+function animateMultiplier(target){
+return new Promise(resolve=>{
+let current=1.00;
+target=parseFloat(target);
+const speed=0.015;
+
+function step(){
+current+= (target-current)*speed;
+if(current>=target-0.01){
+display.textContent=target.toFixed(2)+"x";
+resolve();
+}else{
+display.textContent=current.toFixed(2)+"x";
+requestAnimationFrame(step);
+}
+}
+step();
+});
+}
+
+startBtn.onclick=async()=>{
+startBtn.disabled=true;
+startBtn.textContent="WAITING...";
+display.textContent="1.00x";
+
+const target=getTargetValue();
+await animateMultiplier(target);
+
+setTimeout(()=>{
+startBtn.disabled=false;
+startBtn.textContent="START";
+display.textContent="--";
+},5000);
+};
+</script>
+
+</body>
+</html>
