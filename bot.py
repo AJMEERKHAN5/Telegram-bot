@@ -78,6 +78,17 @@ _BACKGROUND_TASKS = set()
 # finds the pending delivery on startup and finishes it.
 PENDING_DIR = "pending-deliveries"
 
+# Every project a user submits for a build is also archived into
+# this folder of the repo, so the owner can download the projects
+# back from GitHub and rebuild them whenever he wants. When the
+# archived file count crosses a multiple of ARCHIVE_NOTIFY_EVERY,
+# the bot notifies the owner once per threshold; the highest
+# notified threshold is persisted in a small state file inside
+# the folder so restarts/redeploys never re-notify.
+ARCHIVE_DIR = "user-projects"
+ARCHIVE_STATE_NAME = ".archive-state.json"
+ARCHIVE_NOTIFY_EVERY = 100
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -406,6 +417,338 @@ def list_pending_deliveries():
             )
 
     return jobs
+
+
+# ---------------- project archive (owner's copies) ----------------
+
+
+def owner_chat_ids():
+    """Telegram chats that receive owner notifications.
+
+    The only owner/authorized identity the bot has is the
+    ALLOWED_USERS set from the environment — the same set
+    authorized() checks. In the owner's deployment it holds his
+    own Telegram user ID. When it is empty the bot is open to
+    everyone and there is no identifiable owner chat, so
+    notifications are skipped."""
+    return sorted(ALLOWED_USERS)
+
+
+def sanitize_archive_component(text, fallback="file", max_len=48):
+    """Make one component of an archive file name safe:
+    lowercase ASCII letters/digits and a few separators only."""
+    cleaned = re.sub(
+        r"[^a-z0-9._-]+", "-", (text or "").strip().lower()
+    )
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-._")
+
+    if not cleaned:
+        return fallback
+
+    return cleaned[:max_len].strip("-._") or fallback
+
+
+def archive_sender_label(sender_id, sender_username):
+    """Who sent the project: @username when known, else the
+    numeric Telegram user ID."""
+    if sender_username:
+        return "@" + str(sender_username).strip().lstrip("@")
+
+    if sender_id is not None:
+        return f"user-{sender_id}"
+
+    return "user-unknown"
+
+
+def archive_entry_name(
+    date_str,
+    sender_label,
+    app_name,
+    job_id,
+    original_filename=None,
+):
+    """File name for one archived project, e.g.
+    2026-11-29_ajmeer-khan_cool-app_bc3d92e25aa1_project.zip
+
+    Date, sender, app name and job ID are all in the name so the
+    owner can find a project again; the original file name is
+    kept at the end where practical. URL-mode jobs (no submitted
+    file) get the same base name with a .url.txt suffix."""
+    parts = [
+        date_str,
+        sanitize_archive_component(sender_label, "user"),
+        sanitize_archive_component(app_name, "app", max_len=40),
+        sanitize_archive_component(job_id, "job", max_len=16),
+    ]
+
+    base = "_".join(parts)
+
+    if not original_filename:
+        return base + ".url.txt"
+
+    stem, dot, ext = str(original_filename).rpartition(".")
+    ext = ext.lower() if dot else ""
+
+    if not re.fullmatch(r"[a-z0-9]{1,10}", ext or ""):
+        stem, ext = str(original_filename), ""
+
+    stem = sanitize_archive_component(stem, "project", max_len=60)
+
+    name = f"{base}_{stem}"
+
+    if ext:
+        name += f".{ext}"
+
+    return name[:200]
+
+
+def build_url_record(
+    url, app_name, job_id, package_name, date_str, sender_label
+):
+    """Text record archived for URL-mode jobs (no submitted
+    file): everything the owner needs to rebuild the same app
+    later."""
+    lines = [
+        "AJMEER KHAN APK BUILDER - archived project (URL mode)",
+        "",
+        f"Date (UTC): {date_str}",
+        f"From: {sender_label}",
+        f"App name: {app_name}",
+        f"Job ID: {job_id}",
+        f"Package: {package_name}",
+        f"URL: {url}",
+        "",
+        "Rebuild: send this URL to the bot again with the same "
+        "app name.",
+    ]
+
+    return "\n".join(lines) + "\n"
+
+
+def _archive_state_path():
+    return f"{ARCHIVE_DIR}/{ARCHIVE_STATE_NAME}"
+
+
+def list_archive_entries():
+    """Direct children of the archive folder (empty list when
+    the folder does not exist yet)."""
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{ARCHIVE_DIR}?ref={GITHUB_BRANCH}"
+    )
+
+    try:
+        items = github_request("GET", endpoint)
+    except RuntimeError:
+        return []
+
+    if not isinstance(items, list):
+        return []
+
+    return items
+
+
+def count_archive_files():
+    """How many projects are archived (the state file is not a
+    project and is never counted)."""
+    return sum(
+        1
+        for item in list_archive_entries()
+        if item.get("type") == "file"
+        and item.get("name") != ARCHIVE_STATE_NAME
+    )
+
+
+def read_archive_state():
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{_archive_state_path()}?ref={GITHUB_BRANCH}"
+    )
+
+    try:
+        info = github_request("GET", endpoint)
+    except RuntimeError:
+        return {}
+
+    try:
+        raw = base64.b64decode(info.get("content", ""))
+        state = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+
+    return state if isinstance(state, dict) else {}
+
+
+def write_archive_state(state):
+    path = _archive_state_path()
+
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{path}"
+    )
+
+    sha = None
+
+    try:
+        info = github_request(
+            "GET", endpoint + f"?ref={GITHUB_BRANCH}"
+        )
+        sha = info.get("sha")
+    except RuntimeError:
+        sha = None
+
+    payload = {
+        "message": f"Update project archive state: {path}",
+        "content": base64.b64encode(
+            json.dumps(state).encode("utf-8")
+        ).decode("ascii"),
+        "branch": GITHUB_BRANCH,
+    }
+
+    if sha:
+        payload["sha"] = sha
+
+    return github_request("PUT", endpoint, payload)
+
+
+def crossed_archive_threshold(count, notified):
+    """The newest multiple of ARCHIVE_NOTIFY_EVERY that `count`
+    has reached beyond the already-notified threshold, or
+    None."""
+    latest = (count // ARCHIVE_NOTIFY_EVERY) * ARCHIVE_NOTIFY_EVERY
+
+    if latest > notified:
+        return latest
+
+    return None
+
+
+def archive_milestone_message(count):
+    return (
+        "📁 PROJECT ARCHIVE UPDATE\n\n"
+        f"GitHub folder `{ARCHIVE_DIR}/` mein ab {count} project "
+        "files jama ho gayi hain.\n\n"
+        "📥 Download / dekhen:\n"
+        f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/tree/{GITHUB_BRANCH}/{ARCHIVE_DIR}\n\n"
+        "👑 AJMEER KHAN HACKER KING"
+    )
+
+
+async def archive_build(
+    bot,
+    *,
+    mode,
+    app_name,
+    job_id,
+    package_name=None,
+    url=None,
+    archive_data=None,
+    archive_filename=None,
+    sender_id=None,
+    sender_username=None,
+):
+    """Save the owner's archive copy of one build into
+    user-projects/ on GitHub, and notify the owner when the
+    archive crosses a multiple of ARCHIVE_NOTIFY_EVERY files.
+
+    File jobs archive the ORIGINAL submitted bytes (stashed at
+    receive time, before any server-file stripping or URL
+    conversion); URL jobs archive a small text record instead.
+
+    This is the owner's copy only: it NEVER raises, so a failure
+    here can never break or block the user's build or APK
+    delivery."""
+    try:
+        date_str = datetime.datetime.now(
+            datetime.timezone.utc
+        ).strftime("%Y-%m-%d")
+        sender_label = archive_sender_label(
+            sender_id, sender_username
+        )
+
+        if archive_data is not None:
+            entry = archive_entry_name(
+                date_str,
+                sender_label,
+                app_name,
+                job_id,
+                original_filename=archive_filename,
+            )
+            content = archive_data
+        elif url:
+            entry = archive_entry_name(
+                date_str, sender_label, app_name, job_id
+            )
+            content = build_url_record(
+                url,
+                app_name,
+                job_id,
+                package_name,
+                date_str,
+                sender_label,
+            ).encode("utf-8")
+        else:
+            logger.warning(
+                "Nothing to archive for job %s "
+                "(no submitted file and no URL)",
+                job_id,
+            )
+            return
+
+        path = f"{ARCHIVE_DIR}/{entry}"
+
+        await asyncio.to_thread(
+            upload_to_github,
+            path,
+            content,
+            f"Archive user project: {path}",
+        )
+
+        count = await asyncio.to_thread(count_archive_files)
+        state = await asyncio.to_thread(read_archive_state)
+
+        try:
+            notified = int(state.get("notified_threshold") or 0)
+        except (TypeError, ValueError):
+            notified = 0
+
+        threshold = crossed_archive_threshold(count, notified)
+
+        if threshold is None:
+            return
+
+        targets = owner_chat_ids()
+
+        if not targets:
+            logger.info(
+                "Project archive reached %d files but "
+                "ALLOWED_USERS is empty - no owner chat to "
+                "notify.",
+                threshold,
+            )
+            return
+
+        text = archive_milestone_message(threshold)
+        sent = False
+
+        for chat_id in targets:
+            try:
+                await bot.send_message(chat_id, text)
+                sent = True
+            except Exception:
+                logger.exception(
+                    "Could not send archive milestone to %s",
+                    chat_id,
+                )
+
+        if sent:
+            state["notified_threshold"] = threshold
+            await asyncio.to_thread(write_archive_state, state)
+    except Exception:
+        logger.exception(
+            "Project archive step failed (build unaffected)"
+        )
 
 
 def extract_apk(zip_bytes):
@@ -1370,6 +1713,8 @@ async def receive_file(
                 "mode": "files",
                 "data": data,
                 "filename": filename,
+                "archive_data": data,
+                "archive_filename": filename,
                 "extension": extension,
                 "project_type": project_type,
                 "web_root": web_root,
@@ -1412,6 +1757,8 @@ async def receive_file(
             "mode": "files",
             "data": data,
             "filename": filename,
+            "archive_data": data,
+            "archive_filename": filename,
             "extension": extension,
             "project_type": project_type,
             "web_root": web_root,
@@ -2057,6 +2404,33 @@ async def finalize_build(
             )
         except Exception:
             logger.exception("Could not record pending APK delivery")
+
+        # Owner's archive copy of the submitted project (see
+        # archive_build): the original file — or a URL record —
+        # is saved into user-projects/ on GitHub so the owner can
+        # download it later and rebuild. Fully fail-soft: it must
+        # never break the build or the delivery.
+        try:
+            await archive_build(
+                context.bot,
+                mode=mode,
+                app_name=app_name,
+                job_id=job_id,
+                package_name=package_name,
+                url=job.get("url"),
+                archive_data=job.get("archive_data"),
+                archive_filename=job.get("archive_filename"),
+                sender_id=getattr(
+                    update.effective_user, "id", None
+                ),
+                sender_username=getattr(
+                    update.effective_user, "username", None
+                ),
+            )
+        except Exception:
+            logger.exception(
+                "Project archive step failed (build unaffected)"
+            )
 
         # Watch the build in the background and deliver the APK
         # back to this chat when it is ready.

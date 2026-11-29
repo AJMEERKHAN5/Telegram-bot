@@ -8,6 +8,8 @@ with recorders, Telegram objects are small fakes.
 """
 
 import asyncio
+import base64
+import datetime
 import io
 import json
 import os
@@ -25,6 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import bot  # noqa: E402
 from telegram.ext import ConversationHandler  # noqa: E402
+
+# The flow recorders replace these with fakes; the dedicated
+# archive tests restore the real ones.
+REAL_ARCHIVE_BUILD = bot.archive_build
+REAL_UPLOAD_TO_GITHUB = bot.upload_to_github
 
 END = ConversationHandler.END
 
@@ -163,10 +170,14 @@ def install_recorders():
     async def fake_deliver(*args, **kwargs):
         CALLS.append(("deliver", args, kwargs))
 
+    async def fake_archive(bot_, **kwargs):
+        CALLS.append(("archive", kwargs.get("job_id"), kwargs))
+
     bot.upload_to_github = fake_upload
     bot.trigger_workflow = fake_trigger
     bot.save_pending_delivery = fake_pending
     bot.deliver_and_cleanup = fake_deliver
+    bot.archive_build = fake_archive
 
 
 def call_kinds():
@@ -188,6 +199,13 @@ def uploaded_config():
     for kind, path, content in CALLS:
         if kind == "upload" and path.endswith(".json"):
             return json.loads(content.decode("utf-8"))
+    return None
+
+
+def archived_call():
+    for kind, _, payload in CALLS:
+        if kind == "archive":
+            return payload
     return None
 
 
@@ -493,9 +511,12 @@ async def test_files_flow_with_photo_logo():
     await asyncio.sleep(0.05)
     check("photo logo -> END (finalized)", state == END)
     check(
-        "github order input<icon<config<dispatch<pending<deliver",
+        "github order input<icon<config<dispatch<pending<archive<deliver",
         call_kinds()
-        == ["upload", "upload", "upload", "dispatch", "pending", "deliver"],
+        == [
+            "upload", "upload", "upload",
+            "dispatch", "pending", "archive", "deliver",
+        ],
     )
     paths = [path for kind, path, _ in CALLS if kind == "upload"]
     check("input uploaded first", paths[0].startswith("builds/") and paths[0].endswith(".html"))
@@ -514,6 +535,17 @@ async def test_files_flow_with_photo_logo():
     check("config icon path", config["icon"] == paths[1])
     check("config project type", config["project_type"] == "static")
     check("stash cleaned after finalize", "build_job" not in context.user_data)
+    archived = archived_call()
+    check("archive step ran", archived is not None)
+    check(
+        "archive got the submitted file bytes",
+        archived["archive_data"] == html,
+    )
+    check(
+        "archive got the original filename",
+        archived["archive_filename"] == "site.html",
+    )
+    check("archive got the sender id", archived["sender_id"] == 42)
 
 
 async def test_skip_via_callback():
@@ -535,7 +567,11 @@ async def test_skip_via_callback():
     check("skip -> END", state == END)
     check(
         "no icon upload on skip",
-        call_kinds() == ["upload", "upload", "dispatch", "pending", "deliver"],
+        call_kinds()
+        == [
+            "upload", "upload",
+            "dispatch", "pending", "archive", "deliver",
+        ],
     )
     config = uploaded_config()
     check("config icon is null on skip", config["icon"] is None)
@@ -614,6 +650,15 @@ async def test_url_flow():
     config = uploaded_config()
     check("config mode url", config["mode"] == "url")
     check("config url recorded", config["url"] == "https://example.com/shop")
+    archived = archived_call()
+    check(
+        "url job archived as a record (no file bytes)",
+        archived is not None and archived["archive_data"] is None,
+    )
+    check(
+        "url record carries the url",
+        archived["url"] == "https://example.com/shop",
+    )
     uploads = {path: content for kind, path, content in CALLS if kind == "upload"}
     html_uploads = [c for p, c in uploads.items() if p.endswith(".html")]
     check(
@@ -756,6 +801,19 @@ async def test_php_single_file_url_flow():
     check("config mode url", config["mode"] == "url")
     check("config url recorded", config["url"] == "https://myphp.example.com")
     check("config project type php", config["project_type"] == "php")
+    archived = archived_call()
+    check(
+        "php file archived despite url conversion",
+        archived["archive_data"] == b"<?php echo 'hi';",
+    )
+    check(
+        "php archive filename kept",
+        archived["archive_filename"] == "index.php",
+    )
+    check(
+        "archive also carries the hosting url",
+        archived["url"] == "https://myphp.example.com",
+    )
     uploads = {path: content for kind, path, content in CALLS if kind == "upload"}
     html_uploads = [c for p, c in uploads.items() if p.endswith(".html")]
     check(
@@ -871,6 +929,15 @@ async def test_php_mixed_frontend_only():
     check(
         "uploaded zip contains no php",
         bot.zip_entry_names(zip_uploads[0]) == ["index.html", "style.css"],
+    )
+    archived = archived_call()
+    check(
+        "archive kept the ORIGINAL zip bytes",
+        archived["archive_data"] == data,
+    )
+    check(
+        "archived zip still contains the php files",
+        "index.php" in bot.zip_entry_names(archived["archive_data"]),
     )
     config = uploaded_config()
     check("config mode files", config["mode"] == "files")
@@ -1044,6 +1111,338 @@ async def test_mixed_all_server_types():
     )
 
 
+# ---------------- archive tests ----------------
+
+
+class FakeGitHubRepo:
+    """In-memory stand-in for the GitHub contents API — just
+    enough for the archive helpers: PUT/GET one file and GET a
+    directory listing. The real upload_to_github() runs against
+    it unchanged."""
+
+    def __init__(self):
+        self.files = {}
+
+    def request(self, method, endpoint, data=None):
+        path = endpoint.split("/contents/", 1)[1].split("?", 1)[0]
+
+        if method == "PUT":
+            self.files[path] = base64.b64decode(data["content"])
+            return {}
+
+        if method == "GET":
+            if path in self.files:
+                return {
+                    "name": path.rsplit("/", 1)[-1],
+                    "path": path,
+                    "sha": f"sha:{path}",
+                    "content": base64.b64encode(
+                        self.files[path]
+                    ).decode("ascii"),
+                    "type": "file",
+                }
+
+            prefix = path.rstrip("/") + "/"
+            children = {}
+
+            for stored in self.files:
+                if stored.startswith(prefix):
+                    rest = stored[len(prefix):]
+                    name = rest.split("/", 1)[0]
+                    children[name] = {
+                        "name": name,
+                        "path": prefix + name,
+                        "type": "file" if "/" not in rest else "dir",
+                    }
+
+            if children:
+                return list(children.values())
+
+            raise RuntimeError("GitHub error 404: not found")
+
+        raise AssertionError(f"unexpected method {method}")
+
+
+class ArchiveNotifyBot:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append((chat_id, text))
+
+
+def install_archive_github():
+    """Restore the real archive code and point the bot's GitHub
+    layer at a fresh in-memory repo."""
+    bot.archive_build = REAL_ARCHIVE_BUILD
+    bot.upload_to_github = REAL_UPLOAD_TO_GITHUB
+    repo = FakeGitHubRepo()
+    bot.github_request = repo.request
+    return repo
+
+
+def test_archive_helpers():
+    print("archive helpers")
+    check(
+        "threshold: 99 not reached",
+        bot.crossed_archive_threshold(99, 0) is None,
+    )
+    check(
+        "threshold: 100 reached",
+        bot.crossed_archive_threshold(100, 0) == 100,
+    )
+    check(
+        "threshold: 101 already notified",
+        bot.crossed_archive_threshold(101, 100) is None,
+    )
+    check(
+        "threshold: 199 still below next",
+        bot.crossed_archive_threshold(199, 100) is None,
+    )
+    check(
+        "threshold: 200 reached",
+        bot.crossed_archive_threshold(200, 100) == 200,
+    )
+    check(
+        "threshold: jump lands on latest multiple",
+        bot.crossed_archive_threshold(350, 200) == 300,
+    )
+    check(
+        "sanitize spaces and symbols",
+        bot.sanitize_archive_component("My Project!!")
+        == "my-project",
+    )
+    check(
+        "sanitize removes path separators",
+        "/" not in bot.sanitize_archive_component("a/b\\c")
+        and "\\" not in bot.sanitize_archive_component("a/b\\c"),
+    )
+    check(
+        "sanitize falls back on non-ascii",
+        bot.sanitize_archive_component("اردو") == "file",
+    )
+    check(
+        "entry name shape (file job)",
+        bot.archive_entry_name(
+            "2026-11-29",
+            "@Ajmeer_Khan",
+            "Cool App",
+            "bc3d92e25aa1",
+            "My Project.zip",
+        )
+        == "2026-11-29_ajmeer_khan_cool-app_"
+        "bc3d92e25aa1_my-project.zip",
+    )
+    check(
+        "entry name shape (url job)",
+        bot.archive_entry_name(
+            "2026-11-29", "user-7", "My Site", "fbd96cd3a452"
+        )
+        == "2026-11-29_user-7_my-site_fbd96cd3a452.url.txt",
+    )
+    saved = bot.ALLOWED_USERS
+    bot.ALLOWED_USERS = {3, 1, 2}
+    try:
+        check(
+            "owner chats come from ALLOWED_USERS",
+            bot.owner_chat_ids() == [1, 2, 3],
+        )
+    finally:
+        bot.ALLOWED_USERS = saved
+
+
+async def test_archive_files_mode():
+    print("archive: files-mode job archived with original bytes")
+    repo = install_archive_github()
+    saved = bot.ALLOWED_USERS
+    bot.ALLOWED_USERS = {42}
+    try:
+        notify_bot = ArchiveNotifyBot()
+        await bot.archive_build(
+            notify_bot,
+            mode="files",
+            app_name="Cool App",
+            job_id="bc3d92e25aa1",
+            package_name="com.ajmeer.cool_app.bbc3d92e25aa1",
+            archive_data=b"ORIGINAL-BYTES",
+            archive_filename="My Project.zip",
+            sender_id=42,
+            sender_username="ajmeer_khan",
+        )
+        paths = [
+            p for p in repo.files if p.startswith("user-projects/")
+        ]
+        check("exactly one archive entry", len(paths) == 1)
+        name = paths[0].split("/", 1)[1]
+        today = datetime.datetime.now(
+            datetime.timezone.utc
+        ).strftime("%Y-%m-%d")
+        check("entry name has the date", name.startswith(today + "_"))
+        check("entry name has the sender", "_ajmeer_khan_" in name)
+        check(
+            "entry name has app and job id",
+            "cool-app" in name and "bc3d92e25aa1" in name,
+        )
+        check(
+            "entry name keeps the original filename",
+            name.endswith("_my-project.zip"),
+        )
+        check(
+            "archived bytes are the exact originals",
+            repo.files[paths[0]] == b"ORIGINAL-BYTES",
+        )
+        check("no milestone at one file", notify_bot.sent == [])
+    finally:
+        bot.ALLOWED_USERS = saved
+
+
+async def test_archive_url_record():
+    print("archive: url-mode job archived as a text record")
+    repo = install_archive_github()
+    saved = bot.ALLOWED_USERS
+    bot.ALLOWED_USERS = {42}
+    try:
+        notify_bot = ArchiveNotifyBot()
+        await bot.archive_build(
+            notify_bot,
+            mode="url",
+            app_name="My Site",
+            job_id="fbd96cd3a452",
+            package_name="com.ajmeer.my_site.bfbd96cd3a452",
+            url="https://example.com/shop",
+            sender_id=7,
+            sender_username=None,
+        )
+        paths = [
+            p for p in repo.files if p.startswith("user-projects/")
+        ]
+        check("exactly one archive entry", len(paths) == 1)
+        check(
+            "url entry uses the .url.txt suffix",
+            paths[0].endswith(".url.txt"),
+        )
+        record = repo.files[paths[0]].decode("utf-8")
+        check("record contains the url", "https://example.com/shop" in record)
+        check("record contains the app name", "My Site" in record)
+        check("record contains the sender", "user-7" in record)
+        today = datetime.datetime.now(
+            datetime.timezone.utc
+        ).strftime("%Y-%m-%d")
+        check("record contains the date", today in record)
+    finally:
+        bot.ALLOWED_USERS = saved
+
+
+async def test_archive_thresholds():
+    print("archive: owner notified once per 100 files")
+    repo = install_archive_github()
+    saved = bot.ALLOWED_USERS
+    bot.ALLOWED_USERS = {42}
+    try:
+        notify_bot = ArchiveNotifyBot()
+
+        async def add_one(job_id):
+            await bot.archive_build(
+                notify_bot,
+                mode="files",
+                app_name="App",
+                job_id=job_id,
+                archive_data=b"data",
+                archive_filename="p.zip",
+                sender_id=42,
+                sender_username=None,
+            )
+
+        for i in range(99):
+            repo.files[f"user-projects/seed-{i:03d}.zip"] = b"x"
+
+        check("count before crossing", bot.count_archive_files() == 99)
+
+        await add_one("job000000100")
+        check(
+            "notified once at 100",
+            len(notify_bot.sent) == 1
+            and notify_bot.sent[0][0] == 42
+            and "100" in notify_bot.sent[0][1],
+        )
+        check(
+            "state persisted at 100",
+            bot.read_archive_state().get("notified_threshold") == 100,
+        )
+        check(
+            "state file itself is not counted",
+            bot.count_archive_files() == 100,
+        )
+
+        await add_one("job000000101")
+        check("no repeat notification at 101", len(notify_bot.sent) == 1)
+
+        for i in range(98):
+            repo.files[f"user-projects/fill-{i:03d}.zip"] = b"x"
+
+        check("count at 199", bot.count_archive_files() == 199)
+
+        await add_one("job000000200")
+        check(
+            "notified again at 200",
+            len(notify_bot.sent) == 2
+            and "200" in notify_bot.sent[1][1],
+        )
+        check(
+            "state persisted at 200",
+            bot.read_archive_state().get("notified_threshold") == 200,
+        )
+    finally:
+        bot.ALLOWED_USERS = saved
+
+
+async def test_archive_failure_never_breaks():
+    print("archive: failures never break a build")
+    repo = install_archive_github()
+    saved = bot.ALLOWED_USERS
+    bot.ALLOWED_USERS = {42}
+    try:
+        def boom(path, content, message=None):
+            raise RuntimeError("github is down")
+
+        bot.upload_to_github = boom
+        result = await bot.archive_build(
+            ArchiveNotifyBot(),
+            mode="files",
+            app_name="App",
+            job_id="deadbeef0000",
+            archive_data=b"x",
+            archive_filename="p.zip",
+            sender_id=42,
+        )
+        check("archive_build swallows upload failure", result is None)
+    finally:
+        bot.upload_to_github = REAL_UPLOAD_TO_GITHUB
+        bot.ALLOWED_USERS = saved
+
+    # Finalize level: the archive step explodes, the build must
+    # still be dispatched and delivered.
+    install_recorders()
+
+    async def exploding_archive(bot_, **kwargs):
+        raise RuntimeError("archive exploded")
+
+    bot.archive_build = exploding_archive
+
+    context = make_context({"doc1": b"<html></html>"})
+    message = FakeMessage(document=make_document("a.html", file_id="doc1"))
+    await bot.receive_file(FakeUpdate(message), context)
+
+    message = FakeMessage(text="Safe App")
+    await bot.receive_name(FakeUpdate(message), context)
+
+    state = await bot.skip_logo(FakeUpdate(FakeMessage()), context)
+    await asyncio.sleep(0.05)
+    check("finalize survives archive failure", state == END)
+    check("build still dispatched", "dispatch" in call_kinds())
+    check("delivery still started", "deliver" in call_kinds())
+
+
 async def run_flow_tests():
     await test_files_flow_with_photo_logo()
     await test_skip_via_callback()
@@ -1062,6 +1461,10 @@ async def run_flow_tests():
     await test_node_server_only_no_server()
     await test_server_give_up()
     await test_mixed_all_server_types()
+    await test_archive_files_mode()
+    await test_archive_url_record()
+    await test_archive_thresholds()
+    await test_archive_failure_never_breaks()
 
 
 def main():
@@ -1071,6 +1474,7 @@ def main():
     test_detect_project()
     test_placeholder()
     test_server_helpers()
+    test_archive_helpers()
     asyncio.run(run_flow_tests())
 
     print(f"\n{passed} passed, {failed} failed")
