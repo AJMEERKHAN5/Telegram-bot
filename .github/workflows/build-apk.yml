@@ -1,4 +1,4 @@
-Name: Automatic APK Builder
+name: Automatic APK Builder
 
 on:
   workflow_dispatch:
