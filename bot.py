@@ -61,6 +61,14 @@ RUN_FIND_INTERVAL = 10
 # garbage-collected while running.
 _BACKGROUND_TASKS = set()
 
+# Pending APK deliveries are recorded as small JSON files in this
+# directory of the repo itself. Railway restarts the bot on every
+# push to the deployment branch — including the bot's own build
+# input uploads — which used to kill the in-memory delivery task
+# silently. With the record stored in the repo, a restarted bot
+# finds the pending delivery on startup and finishes it.
+PENDING_DIR = "pending-deliveries"
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -267,6 +275,126 @@ def download_artifact(artifact_id):
     return github_download(endpoint)
 
 
+def _pending_path(job_id):
+    return f"{PENDING_DIR}/{job_id}.json"
+
+
+def save_pending_delivery(job_id, chat_id, filename, dispatch_epoch):
+    """Record a pending APK delivery in the repo so it survives a
+    bot restart (see PENDING_DIR note above)."""
+    payload = {
+        "job_id": job_id,
+        "chat_id": chat_id,
+        "filename": filename,
+        "dispatch_epoch": dispatch_epoch,
+    }
+
+    encoded = base64.b64encode(
+        json.dumps(payload).encode("utf-8")
+    ).decode("ascii")
+
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{_pending_path(job_id)}"
+    )
+
+    return github_request(
+        "PUT",
+        endpoint,
+        {
+            "message": f"Track APK delivery: {job_id}",
+            "content": encoded,
+            "branch": GITHUB_BRANCH,
+        },
+    )
+
+
+def delete_pending_delivery(job_id):
+    """Remove the pending-delivery record once delivery is over."""
+    path = _pending_path(job_id)
+
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{path}?ref={GITHUB_BRANCH}"
+    )
+
+    try:
+        info = github_request("GET", endpoint)
+    except RuntimeError:
+        return  # Record already gone — nothing to clean up.
+
+    sha = info.get("sha")
+
+    if not sha:
+        return
+
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{path}"
+    )
+
+    github_request(
+        "DELETE",
+        endpoint,
+        {
+            "message": f"APK delivery finished: {job_id}",
+            "sha": sha,
+            "branch": GITHUB_BRANCH,
+        },
+    )
+
+
+def list_pending_deliveries():
+    """Return all recorded pending deliveries (empty list if the
+    directory does not exist yet)."""
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/contents/{PENDING_DIR}?ref={GITHUB_BRANCH}"
+    )
+
+    try:
+        items = github_request("GET", endpoint)
+    except RuntimeError:
+        return []
+
+    if not isinstance(items, list):
+        return []
+
+    jobs = []
+
+    for item in items:
+        if item.get("type") != "file":
+            continue
+
+        if not item.get("name", "").endswith(".json"):
+            continue
+
+        try:
+            file_endpoint = (
+                f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+                f"/contents/{item['path']}?ref={GITHUB_BRANCH}"
+            )
+
+            info = github_request("GET", file_endpoint)
+            raw = base64.b64decode(info.get("content", ""))
+            payload = json.loads(raw.decode("utf-8"))
+
+            jobs.append(
+                {
+                    "job_id": payload["job_id"],
+                    "chat_id": payload["chat_id"],
+                    "filename": payload.get("filename", "website.html"),
+                    "dispatch_epoch": float(payload["dispatch_epoch"]),
+                }
+            )
+        except Exception:
+            logger.exception(
+                "Could not read pending delivery %s", item.get("path")
+            )
+
+    return jobs
+
+
 def extract_apk(zip_bytes):
     """Return (entry_name, apk_bytes) for the .apk inside an artifact
     zip, or None if the zip holds no APK."""
@@ -294,16 +422,16 @@ async def deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch):
     deadline = dispatch_epoch + BUILD_TIMEOUT
 
     try:
-        # 1. Find the run our dispatch created.
-        run = None
+        # 1. Find the run our dispatch created. Always try at least
+        # once, even if the deadline has already passed — a delivery
+        # recovered after a restart may belong to a build that
+        # finished long ago, and it should still be delivered.
+        run = await asyncio.to_thread(find_new_run, dispatch_epoch)
 
-        while time.time() < deadline:
-            run = await asyncio.to_thread(find_new_run, dispatch_epoch)
-
-            if run:
-                break
-
+        while not run and time.time() < deadline:
             await asyncio.sleep(RUN_FIND_INTERVAL)
+
+            run = await asyncio.to_thread(find_new_run, dispatch_epoch)
 
         if not run:
             await bot.send_message(
@@ -483,6 +611,48 @@ async def deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch):
             logger.exception("Could not send APK delivery failure notice")
 
 
+async def deliver_and_cleanup(bot, chat_id, job_id, filename, dispatch_epoch):
+    """Deliver the APK, then remove its pending-delivery record so
+    a later restart does not deliver it a second time."""
+    try:
+        await deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch)
+    finally:
+        try:
+            await asyncio.to_thread(delete_pending_delivery, job_id)
+        except Exception:
+            logger.exception(
+                "Could not remove pending delivery record %s", job_id
+            )
+
+
+async def recover_pending_deliveries(application):
+    """post_init hook: resume any delivery that was interrupted by
+    a bot restart (Railway redeploys on every push to main,
+    including this bot's own build-input uploads)."""
+    try:
+        jobs = await asyncio.to_thread(list_pending_deliveries)
+    except Exception:
+        logger.exception("Pending delivery recovery scan failed")
+        return
+
+    for job in jobs:
+        logger.info(
+            "Recovering interrupted APK delivery %s", job["job_id"]
+        )
+
+        task = asyncio.create_task(
+            deliver_and_cleanup(
+                application.bot,
+                job["chat_id"],
+                job["job_id"],
+                job["filename"],
+                job["dispatch_epoch"],
+            )
+        )
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
 def validate_zip(data):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -657,10 +827,25 @@ async def process_file(
             "👑 AJMEER KHAN HACKER KING"
         )
 
+        # Record the delivery in the repo BEFORE watching the
+        # build, so a restart (Railway redeploys on the push this
+        # submission itself just made) cannot lose it: the next
+        # start recovers it via recover_pending_deliveries.
+        try:
+            await asyncio.to_thread(
+                save_pending_delivery,
+                job_id,
+                message.chat_id,
+                filename,
+                dispatch_epoch,
+            )
+        except Exception:
+            logger.exception("Could not record pending APK delivery")
+
         # Watch the build in the background and deliver the APK
         # back to this chat when it is ready.
         task = asyncio.create_task(
-            deliver_apk(
+            deliver_and_cleanup(
                 context.bot,
                 message.chat_id,
                 job_id,
@@ -694,6 +879,7 @@ def main():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .post_init(recover_pending_deliveries)
         .build()
     )
 
