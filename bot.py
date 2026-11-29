@@ -2,11 +2,13 @@
 import os
 import io
 import json
+import time
 import uuid
 import base64
 import zipfile
 import logging
 import asyncio
+import datetime
 import urllib.request
 import urllib.error
 
@@ -42,6 +44,22 @@ MAX_FILE_SIZE = 20 * 1024 * 1024
 
 API = "https://api.github.com"
 WORKFLOW = "build-apk.yml"
+
+# Artifact produced by the "Automatic APK Builder" workflow
+# (see .github/workflows/build-apk.yml, step "Upload APK Artifact").
+ARTIFACT_NAME = "Ajmeer-Website-APK"
+
+# Telegram bots can upload documents up to 50 MB.
+TELEGRAM_MAX_DOCUMENT = 50 * 1024 * 1024
+
+# APK delivery: how long to wait for a build, and how often to check.
+BUILD_TIMEOUT = 20 * 60
+RUN_POLL_INTERVAL = 20
+RUN_FIND_INTERVAL = 10
+
+# Keeps references to background delivery tasks so they are not
+# garbage-collected while running.
+_BACKGROUND_TASKS = set()
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -131,6 +149,340 @@ def trigger_workflow(archive_path):
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Stops urllib from following redirects automatically.
+
+    The GitHub artifact download endpoint answers with a redirect to a
+    short-lived signed URL. The Authorization header must not be sent
+    to that second host, so the redirect is handled manually in
+    github_download().
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def github_download(endpoint):
+    """Download raw bytes from the GitHub API (used for artifacts)."""
+    url = API + endpoint
+
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "Ajmeer-Apk-Builder",
+    }
+
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    try:
+        with opener.open(request, timeout=60) as response:
+            return response.read()
+
+    except urllib.error.HTTPError as error:
+        if error.code in (301, 302, 303, 307, 308):
+            location = error.headers.get("Location")
+
+            if location:
+                plain = urllib.request.Request(
+                    location,
+                    headers={"User-Agent": "Ajmeer-Apk-Builder"},
+                    method="GET",
+                )
+
+                with urllib.request.urlopen(plain, timeout=180) as response:
+                    return response.read()
+
+        details = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"GitHub error {error.code}: {details[:1000]}"
+        ) from error
+
+
+def _parse_github_time(value):
+    try:
+        parsed = datetime.datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+        return parsed.timestamp()
+    except (ValueError, AttributeError):
+        return None
+
+
+def find_new_run(dispatch_epoch):
+    """Find the workflow run created by our dispatch.
+
+    Returns the earliest run of this workflow created at or just after
+    the dispatch moment, or None if it has not appeared yet.
+    """
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/actions/workflows/{WORKFLOW}/runs"
+        f"?event=workflow_dispatch&branch={GITHUB_BRANCH}&per_page=10"
+    )
+
+    result = github_request("GET", endpoint)
+
+    candidates = []
+
+    for run in result.get("workflow_runs", []):
+        created = _parse_github_time(run.get("created_at", ""))
+
+        if created is not None and created >= dispatch_epoch - 5:
+            candidates.append((created, run))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def get_run(run_id):
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/actions/runs/{run_id}"
+    )
+
+    return github_request("GET", endpoint)
+
+
+def list_run_artifacts(run_id):
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/actions/runs/{run_id}/artifacts"
+    )
+
+    result = github_request("GET", endpoint)
+    return result.get("artifacts", [])
+
+
+def download_artifact(artifact_id):
+    endpoint = (
+        f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+        f"/actions/artifacts/{artifact_id}/zip"
+    )
+
+    return github_download(endpoint)
+
+
+def extract_apk(zip_bytes):
+    """Return (entry_name, apk_bytes) for the .apk inside an artifact
+    zip, or None if the zip holds no APK."""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        for item in archive.infolist():
+            if item.is_dir():
+                continue
+
+            if item.filename.lower().endswith(".apk"):
+                return item.filename, archive.read(item.filename)
+
+    return None
+
+
+async def deliver_apk(bot, chat_id, job_id, filename, dispatch_epoch):
+    """Watch the dispatched build and send the finished APK back to
+    the same Telegram chat. Runs as a background task; every failure
+    is reported to the user with the GitHub Actions link as fallback
+    and never crashes the bot."""
+    actions_url = (
+        f"https://github.com/{GITHUB_OWNER}/"
+        f"{GITHUB_REPO}/actions"
+    )
+    run_url = actions_url
+    deadline = dispatch_epoch + BUILD_TIMEOUT
+
+    try:
+        # 1. Find the run our dispatch created.
+        run = None
+
+        while time.time() < deadline:
+            run = await asyncio.to_thread(find_new_run, dispatch_epoch)
+
+            if run:
+                break
+
+            await asyncio.sleep(RUN_FIND_INTERVAL)
+
+        if not run:
+            await bot.send_message(
+                chat_id,
+                "⚠️ BUILD TRACKING FAILED\n\n"
+                f"🆔 Build ID: {job_id}\n"
+                "The build was started but its run could not be "
+                "tracked. Please check GitHub Actions:\n"
+                f"{actions_url}\n\n"
+                "👑 AJMEER KHAN HACKER KING",
+            )
+            return
+
+        run_url = run.get("html_url") or run_url
+
+        # 2. Wait until the run finishes.
+        while run.get("status") != "completed":
+            if time.time() >= deadline:
+                await bot.send_message(
+                    chat_id,
+                    "⏰ BUILD IS TAKING TOO LONG\n\n"
+                    f"🆔 Build ID: {job_id}\n"
+                    "The build did not finish in time. Please check "
+                    "GitHub Actions:\n"
+                    f"{run_url}\n\n"
+                    "👑 AJMEER KHAN HACKER KING",
+                )
+                return
+
+            await asyncio.sleep(RUN_POLL_INTERVAL)
+
+            run = await asyncio.to_thread(get_run, run["id"]) or run
+            run_url = run.get("html_url") or run_url
+
+        # 3. Build failed -> tell the user, with the run link.
+        if run.get("conclusion") != "success":
+            await bot.send_message(
+                chat_id,
+                "❌ BUILD FAILED\n\n"
+                f"🆔 Build ID: {job_id}\n"
+                f"📁 File: {filename}\n\n"
+                "معاف کریں، APK نہیں بن سکا۔ تفصیل کے لیے "
+                "GitHub Actions دیکھیں:\n"
+                f"{run_url}\n\n"
+                "👑 AJMEER KHAN HACKER KING",
+            )
+            return
+
+        # 4. Find the APK artifact of this run.
+        artifacts = await asyncio.to_thread(list_run_artifacts, run["id"])
+
+        artifact = None
+
+        for item in artifacts:
+            if item.get("expired"):
+                continue
+
+            if item.get("name") == ARTIFACT_NAME:
+                artifact = item
+                break
+
+            if artifact is None:
+                artifact = item
+
+        if not artifact:
+            await bot.send_message(
+                chat_id,
+                "⚠️ APK ARTIFACT NOT FOUND\n\n"
+                f"🆔 Build ID: {job_id}\n"
+                "The build succeeded but no APK artifact was found. "
+                "Please download it from GitHub Actions:\n"
+                f"{run_url}\n\n"
+                "👑 AJMEER KHAN HACKER KING",
+            )
+            return
+
+        # 5. Download the artifact zip.
+        try:
+            zip_bytes = await asyncio.to_thread(
+                download_artifact, artifact["id"]
+            )
+        except RuntimeError as error:
+            if "GitHub error 403" in str(error):
+                await bot.send_message(
+                    chat_id,
+                    "⚠️ APK DOWNLOAD NOT PERMITTED\n\n"
+                    f"🆔 Build ID: {job_id}\n"
+                    "The build succeeded, but the bot is not allowed "
+                    "to download the APK from GitHub (permission "
+                    "denied). Please download it from GitHub Actions:\n"
+                    f"{run_url}\n\n"
+                    "👑 AJMEER KHAN HACKER KING",
+                )
+            else:
+                await bot.send_message(
+                    chat_id,
+                    "⚠️ APK DOWNLOAD FAILED\n\n"
+                    f"🆔 Build ID: {job_id}\n"
+                    f"Reason: {str(error)[:500]}\n\n"
+                    "Please download the APK from GitHub Actions:\n"
+                    f"{run_url}\n\n"
+                    "👑 AJMEER KHAN HACKER KING",
+                )
+            return
+
+        # 6. Extract the .apk from the artifact zip.
+        found = extract_apk(zip_bytes)
+
+        if not found:
+            await bot.send_message(
+                chat_id,
+                "⚠️ APK NOT FOUND IN ARTIFACT\n\n"
+                f"🆔 Build ID: {job_id}\n"
+                "The downloaded artifact does not contain an APK. "
+                "Please check GitHub Actions:\n"
+                f"{run_url}\n\n"
+                "👑 AJMEER KHAN HACKER KING",
+            )
+            return
+
+        entry_name, apk_bytes = found
+
+        # 7. Telegram's 50 MB bot upload limit.
+        if len(apk_bytes) > TELEGRAM_MAX_DOCUMENT:
+            await bot.send_message(
+                chat_id,
+                "⚠️ APK TOO LARGE FOR TELEGRAM\n\n"
+                f"🆔 Build ID: {job_id}\n"
+                "Your APK is larger than 50 MB, so Telegram cannot "
+                "receive it here. Please download it from GitHub "
+                "Actions:\n"
+                f"{run_url}\n\n"
+                "👑 AJMEER KHAN HACKER KING",
+            )
+            return
+
+        base_name = os.path.splitext(filename)[0]
+        base_name = "".join(
+            char if char.isalnum() or char in "-_" else "_"
+            for char in base_name
+        ).strip("_") or "app"
+        apk_filename = f"{base_name}.apk"
+
+        # 8. Send the APK directly in this chat.
+        await bot.send_document(
+            chat_id=chat_id,
+            document=io.BytesIO(apk_bytes),
+            filename=apk_filename,
+            caption=(
+                "📱 Your APK is ready!\n"
+                f"🆔 Build ID: {job_id}\n\n"
+                "👑 AJMEER KHAN HACKER KING"
+            ),
+        )
+
+        await bot.send_message(
+            chat_id,
+            "✅ APK تیار ہے!\n\n"
+            "اوپر والی فائل ڈاؤن لوڈ کریں اور انسٹال کر لیں۔ 🎉\n\n"
+            "👑 AJMEER KHAN HACKER KING",
+        )
+
+    except Exception:
+        logger.exception("APK delivery failed")
+
+        try:
+            await bot.send_message(
+                chat_id,
+                "⚠️ APK DELIVERY FAILED\n\n"
+                f"🆔 Build ID: {job_id}\n"
+                "Something went wrong while sending the APK here. "
+                "Please check GitHub Actions:\n"
+                f"{run_url}\n\n"
+                "👑 AJMEER KHAN HACKER KING",
+            )
+        except Exception:
+            logger.exception("Could not send APK delivery failure notice")
+
+
 def validate_zip(data):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -209,9 +561,9 @@ async def apk_command(
     await update.message.reply_text(
         "⚡ AUTOMATIC APK BUILDER\n\n"
         "1. Upload your website file.\n"
-        "2. Wait for GitHub Actions.\n"
-        "3. Open the build link.\n"
-        "4. Download the APK artifact.\n\n"
+        "2. Wait here while GitHub Actions builds.\n"
+        "3. The finished APK is sent back to you in this chat.\n"
+        "4. Download it and install.\n\n"
         "Supported: HTML / PHP / ZIP."
     )
 
@@ -281,6 +633,8 @@ async def process_file(
             "🚀 Starting GitHub Actions..."
         )
 
+        dispatch_epoch = time.time()
+
         await asyncio.to_thread(
             trigger_workflow,
             archive_path
@@ -295,12 +649,27 @@ async def process_file(
             "✅ BUILD STARTED SUCCESSFULLY!\n\n"
             f"🆔 Build ID: {job_id}\n"
             f"📁 File: {filename}\n\n"
-            "⚙️ Your APK is being compiled.\n\n"
-            "📦 Open GitHub Actions to check progress "
-            "and download the APK artifact:\n"
+            "⚙️ Your APK is being compiled.\n"
+            "📲 Build مکمل ہوتے ہی APK اسی چیٹ میں بھیج دیا جائے گا — "
+            "بس یہیں انتظار کریں۔\n\n"
+            "📦 GitHub Actions (backup link):\n"
             f"{run_url}\n\n"
             "👑 AJMEER KHAN HACKER KING"
         )
+
+        # Watch the build in the background and deliver the APK
+        # back to this chat when it is ready.
+        task = asyncio.create_task(
+            deliver_apk(
+                context.bot,
+                message.chat_id,
+                job_id,
+                filename,
+                dispatch_epoch,
+            )
+        )
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     except Exception as error:
         logger.exception("APK build submission failed")
