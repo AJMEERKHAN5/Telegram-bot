@@ -86,6 +86,28 @@ def build_conversation():
             MessageHandler(filters.Regex(bot.URL_PATTERN), bot.receive_url),
         ],
         states={
+            bot.ASK_SERVER_URL: [
+                CallbackQueryHandler(
+                    bot.server_no_server_callback,
+                    pattern=r"^server_no_server$",
+                ),
+                CallbackQueryHandler(
+                    bot.server_frontend_only_callback,
+                    pattern=r"^server_frontend_only$",
+                ),
+                CallbackQueryHandler(
+                    bot.server_give_up_callback,
+                    pattern=r"^server_give_up$",
+                ),
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    bot.receive_server_url,
+                ),
+                MessageHandler(
+                    filters.ALL & ~filters.COMMAND,
+                    bot.server_url_other,
+                ),
+            ],
             bot.ASK_NAME: [
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND, bot.receive_name
@@ -163,6 +185,43 @@ def main():
         "filename text not mistaken for URL",
         handler_of(conv, update) is None,
     )
+
+    # In ASK_SERVER_URL:
+    update = make_update(make_message(text="https://example.com"))
+    seed_state(conv, update, bot.ASK_SERVER_URL)
+    check(
+        "ASK_SERVER_URL text -> receive_server_url",
+        handler_of(conv, update) is bot.receive_server_url,
+    )
+
+    photo = PhotoSize(
+        file_id="p1", file_unique_id="pu1", width=10, height=10
+    )
+    update = make_update(make_message(photo=[photo]))
+    seed_state(conv, update, bot.ASK_SERVER_URL)
+    check(
+        "ASK_SERVER_URL photo -> server_url_other hint",
+        handler_of(conv, update) is bot.server_url_other,
+    )
+
+    for data, expected in (
+        ("server_no_server", bot.server_no_server_callback),
+        ("server_frontend_only", bot.server_frontend_only_callback),
+        ("server_give_up", bot.server_give_up_callback),
+    ):
+        query = CallbackQuery(
+            id="q-" + data,
+            from_user=USER,
+            chat_instance="ci",
+            data=data,
+            message=make_message(text="hosting?"),
+        )
+        update = make_update(callback_query=query)
+        seed_state(conv, update, bot.ASK_SERVER_URL)
+        check(
+            f"ASK_SERVER_URL {data} button -> its callback",
+            handler_of(conv, update) is expected,
+        )
 
     # In ASK_NAME:
     update = make_update(make_message(text="My App"))

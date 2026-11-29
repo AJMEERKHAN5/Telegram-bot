@@ -66,9 +66,11 @@ class FakeStatus:
     def __init__(self, text):
         self.text = text
         self.edits = []
+        self.markups = []
 
     async def edit_text(self, text, **kwargs):
         self.edits.append(text)
+        self.markups.append(kwargs.get("reply_markup"))
         self.text = text
 
 
@@ -79,10 +81,12 @@ class FakeMessage:
         self.photo = photo
         self.chat_id = 555
         self.replies = []
+        self.reply_markups = []
         self.statuses = []
 
     async def reply_text(self, text, **kwargs):
         self.replies.append(text)
+        self.reply_markups.append(kwargs.get("reply_markup"))
         status = FakeStatus(text)
         self.statuses.append(status)
         return status
@@ -167,6 +171,17 @@ def install_recorders():
 
 def call_kinds():
     return [kind for kind, _, _ in CALLS]
+
+
+def button_data(markup):
+    if markup is None:
+        return []
+
+    return [
+        button.callback_data
+        for row in markup.inline_keyboard
+        for button in row
+    ]
 
 
 def uploaded_config():
@@ -300,6 +315,155 @@ def test_placeholder():
     html = bot.build_placeholder_html("https://example.com/?a=1&b=2", "My App").decode("utf-8")
     check("url escaped in placeholder", "a=1&amp;b=2" in html)
     check("title present", "<title>My App</title>" in html)
+
+
+def test_server_helpers():
+    print("server-type helpers")
+    check("php single file", bot.project_server_types(["index.php"]) == ("php",))
+    check(
+        "php uppercase extension",
+        bot.project_server_types(["SRC/INDEX.PHP"]) == ("php",),
+    )
+    check(
+        "python via .py",
+        bot.project_server_types(["app.py", "templates/index.html"]) == ("python",),
+    )
+    check(
+        "python via requirements.txt",
+        bot.project_server_types(["requirements.txt", "main.py"]) == ("python",),
+    )
+    check(
+        "node via package.json",
+        bot.project_server_types(["package.json", "server.js"]) == ("node",),
+    )
+    check(
+        "all three, stable order",
+        bot.project_server_types(
+            ["package.json", "app.py", "index.php", "index.html"]
+        )
+        == ("php", "python", "node"),
+    )
+    check(
+        "php not masked by node marker",
+        bot.project_server_types(["package.json", "api.php"]) == ("php", "node"),
+    )
+    check(
+        "static project has no server types",
+        bot.project_server_types(["index.html", "style.css", "app.js"]) == (),
+    )
+    check(
+        "php substring is not a marker",
+        bot.project_server_types(["notes.php.txt"]) == (),
+    )
+    check(
+        "label joins types",
+        bot.server_type_label(("php", "python", "node"))
+        == "PHP + Python + Node.js",
+    )
+    check(
+        "frontend html counts",
+        bot.project_has_static_frontend(["index.php", "index.html"]) is True,
+    )
+    check(
+        "css alone is not a frontend",
+        bot.project_has_static_frontend(["index.php", "s.css"]) is False,
+    )
+    check(
+        "server js is not a frontend",
+        bot.project_has_static_frontend(
+            ["package.json", "server.js"], ("node",)
+        )
+        is False,
+    )
+    check(
+        "page under web root is a frontend",
+        bot.project_has_static_frontend(
+            ["package.json", "server.js", "public/index.html"],
+            ("node",),
+            "public",
+        )
+        is True,
+    )
+    check(
+        "no frontend in php-only",
+        bot.project_has_static_frontend(["index.php", "db.php"]) is False,
+    )
+    check(
+        "zip entry names skip directories",
+        bot.zip_entry_names(make_zip({"a/index.php": "x", "b/": ""}))
+        == ["a/index.php"],
+    )
+
+    stripped = bot.strip_server_files_from_zip(
+        make_zip(
+            {
+                "index.php": "<?php",
+                "lib.PHP": "y",
+                "index.html": "<html>",
+                "css/s.css": "x",
+            }
+        ),
+        ("php",),
+    )
+    check(
+        "strip removes php (any case)",
+        bot.zip_entry_names(stripped) == ["index.html", "css/s.css"],
+    )
+    with zipfile.ZipFile(io.BytesIO(stripped)) as archive:
+        check(
+            "strip keeps other bytes intact",
+            archive.read("index.html") == b"<html>",
+        )
+
+    stripped = bot.strip_server_files_from_zip(
+        make_zip(
+            {
+                "app.py": "x",
+                "requirements.txt": "flask",
+                "templates/index.html": "<html>",
+            }
+        ),
+        ("python",),
+    )
+    check(
+        "strip removes python backend",
+        bot.zip_entry_names(stripped) == ["templates/index.html"],
+    )
+
+    stripped = bot.strip_server_files_from_zip(
+        make_zip(
+            {
+                "package.json": "{}",
+                "server.js": "// backend",
+                "public/index.html": "<html>",
+                "public/app.js": "// frontend",
+            }
+        ),
+        ("node",),
+        web_root="public",
+    )
+    check(
+        "strip removes node backend outside web root",
+        bot.zip_entry_names(stripped)
+        == ["public/index.html", "public/app.js"],
+    )
+
+    stripped = bot.strip_server_files_from_zip(
+        make_zip(
+            {
+                "package.json": "{}",
+                "server.js": "// backend",
+                "app.js": "// frontend",
+                "index.html": "<html>",
+            }
+        ),
+        ("node",),
+        web_root="",
+    )
+    check(
+        "strip at root drops only server entrypoints",
+        bot.zip_entry_names(stripped) == ["app.js", "index.html"],
+    )
 
 
 # ---------------- flow tests ----------------
@@ -458,27 +622,48 @@ async def test_url_flow():
     )
 
 
-async def test_server_only_zip_rejected():
-    print("flow: server-only ZIP rejected honestly")
+async def test_python_server_only_branch():
+    print("flow: python server-only ZIP -> hosting branch")
     install_recorders()
 
     data = make_zip({"app.py": "print('hi')", "requirements.txt": "flask"})
     context = make_context({"doc1": data})
     message = FakeMessage(document=make_document("backend.zip", file_id="doc1"))
     state = await bot.receive_file(FakeUpdate(message), context)
-    check("server-only zip -> END (no conversation)", state == END)
-    check("no stash kept", "build_job" not in context.user_data)
+    check("python server-only zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+    job = context.user_data["build_job"]
+    check("server types recorded", job["server_types"] == ["python"])
+    check("no static frontend", job["has_static_frontend"] is False)
     check("no github calls", CALLS == [])
     edits = message.statuses[0].edits if message.statuses else []
     check(
-        "user told clearly in chat",
-        any("STANDALONE APP NAHI BAN SAKTA" in e for e in edits),
+        "hosting explained in chat",
+        any("PROJECT MIL GAYA" in e for e in edits),
+    )
+    check(
+        "no-server button offered",
+        button_data(message.statuses[0].markups[0]) == ["server_no_server"],
+    )
+
+    # No server -> free Python hosting guidance, no build.
+    button_message = FakeMessage()
+    query = FakeCallbackQuery(button_message)
+    state = await bot.server_no_server_callback(
+        FakeUpdate(callback_query=query), context
+    )
+    check("no-server -> END", state == END)
+    check("no dispatch after guidance", CALLS == [])
+    check("stash dropped", "build_job" not in context.user_data)
+    check(
+        "python hosting options named",
+        any("PythonAnywhere" in r for r in button_message.replies),
     )
 
 
 async def test_project_zip_detection_in_flow():
-    print("flow: node project ZIP")
+    print("flow: node project ZIP -> hosting branch -> URL build")
     install_recorders()
+    bot.check_url_reachable = lambda url, timeout=8: True
 
     data = make_zip(
         {
@@ -490,16 +675,22 @@ async def test_project_zip_detection_in_flow():
     context = make_context({"doc1": data})
     message = FakeMessage(document=make_document("proj.zip", file_id="doc1"))
     state = await bot.receive_file(FakeUpdate(message), context)
-    check("project zip -> ASK_NAME", state == bot.ASK_NAME)
+    check("project zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
     job = context.user_data["build_job"]
     check("detected node", job["project_type"] == "node")
     check("detected web_root public", job["web_root"] == "public")
+
+    message = FakeMessage(text="https://node-app.example.com")
+    state = await bot.receive_server_url(FakeUpdate(message), context)
+    check("hosting url -> ASK_NAME", state == bot.ASK_NAME)
 
     message = FakeMessage(text="Node App")
     await bot.receive_name(FakeUpdate(message), context)
     state = await bot.skip_logo(FakeUpdate(FakeMessage()), context)
     await asyncio.sleep(0.05)
     config = uploaded_config()
+    check("config mode url", config["mode"] == "url")
+    check("config url recorded", config["url"] == "https://node-app.example.com")
     check("config carries web_root", config["web_root"] == "public")
     check("config carries project_type", config["project_type"] == "node")
 
@@ -519,15 +710,358 @@ async def test_empty_name_reask():
     check("no github calls", CALLS == [])
 
 
+async def test_php_single_file_url_flow():
+    print("flow: single .php -> hosting URL -> url build")
+    install_recorders()
+    bot.check_url_reachable = lambda url, timeout=8: True
+
+    context = make_context({"doc1": b"<?php echo 'hi';"})
+    message = FakeMessage(document=make_document("index.php", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("php file -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+    check("no github calls after php file", CALLS == [])
+    job = context.user_data["build_job"]
+    check("php job server types", job["server_types"] == ["php"])
+    check("php job has no static frontend", job["has_static_frontend"] is False)
+    check(
+        "no-server button offered",
+        button_data(message.statuses[0].markups[0]) == ["server_no_server"],
+    )
+    edits = message.statuses[0].edits
+    check(
+        "hosting explained in chat",
+        any("PROJECT MIL GAYA" in e for e in edits),
+    )
+
+    message = FakeMessage(text="ye link nahi hai")
+    state = await bot.receive_server_url(FakeUpdate(message), context)
+    check("invalid url -> re-ask", state == bot.ASK_SERVER_URL)
+    check("still no github calls", CALLS == [])
+
+    message = FakeMessage(text="https://myphp.example.com")
+    state = await bot.receive_server_url(FakeUpdate(message), context)
+    check("valid url -> ASK_NAME", state == bot.ASK_NAME)
+    job = context.user_data["build_job"]
+    check("job converted to url mode", job["mode"] == "url")
+    check("job url recorded", job["url"] == "https://myphp.example.com")
+
+    message = FakeMessage(text="PHP Shop")
+    state = await bot.receive_name(FakeUpdate(message), context)
+    check("name -> ASK_LOGO", state == bot.ASK_LOGO)
+
+    state = await bot.skip_logo(FakeUpdate(FakeMessage()), context)
+    await asyncio.sleep(0.05)
+    check("skip -> END", state == END)
+    config = uploaded_config()
+    check("config mode url", config["mode"] == "url")
+    check("config url recorded", config["url"] == "https://myphp.example.com")
+    check("config project type php", config["project_type"] == "php")
+    uploads = {path: content for kind, path, content in CALLS if kind == "upload"}
+    html_uploads = [c for p, c in uploads.items() if p.endswith(".html")]
+    check(
+        "placeholder html carries the url",
+        html_uploads and b"https://myphp.example.com" in html_uploads[0],
+    )
+
+
+async def test_php_url_unreachable_reask():
+    print("flow: php hosting URL unreachable -> re-ask")
+    install_recorders()
+    bot.check_url_reachable = lambda url, timeout=8: False
+
+    context = make_context({"doc1": b"<?php"})
+    message = FakeMessage(document=make_document("site.php", file_id="doc1"))
+    await bot.receive_file(FakeUpdate(message), context)
+
+    message = FakeMessage(text="https://dead.example.com")
+    state = await bot.receive_server_url(FakeUpdate(message), context)
+    check("unreachable url -> re-ask", state == bot.ASK_SERVER_URL)
+    check("no github calls for dead link", CALLS == [])
+    check(
+        "job not converted",
+        context.user_data["build_job"]["mode"] == "files",
+    )
+
+
+async def test_php_only_zip_no_server():
+    print("flow: php-only ZIP -> no server -> hosting advice")
+    install_recorders()
+
+    data = make_zip({"index.php": "<?php", "db.php": "<?php"})
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("shop.zip", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("php zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+
+    button_message = FakeMessage()
+    query = FakeCallbackQuery(button_message)
+    state = await bot.server_no_server_callback(
+        FakeUpdate(callback_query=query), context
+    )
+    check("no-server php-only -> END", state == END)
+    check("no dispatch", CALLS == [])
+    check("stash dropped", "build_job" not in context.user_data)
+    check(
+        "free php hosting named",
+        any(
+            "InfinityFree" in r and "AwardSpace" in r
+            for r in button_message.replies
+        ),
+    )
+
+
+async def test_php_mixed_frontend_only():
+    print("flow: mixed php+html ZIP -> frontend-only build")
+    install_recorders()
+
+    data = make_zip(
+        {
+            "index.php": "<?php echo 1;",
+            "index.html": "<html>front</html>",
+            "style.css": "body{}",
+            "admin/panel.php": "<?php",
+        }
+    )
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("mixed.zip", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("mixed zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+    check(
+        "static frontend detected",
+        context.user_data["build_job"]["has_static_frontend"] is True,
+    )
+
+    button_message = FakeMessage()
+    query = FakeCallbackQuery(button_message)
+    state = await bot.server_no_server_callback(
+        FakeUpdate(callback_query=query), context
+    )
+    check("frontend exists -> confirm offered", state == bot.ASK_SERVER_URL)
+    check(
+        "explicit warning shown",
+        any("KAAM NAHI" in r for r in button_message.replies),
+    )
+    check(
+        "confirm buttons offered",
+        set(button_data(button_message.reply_markups[0]))
+        == {"server_frontend_only", "server_give_up"},
+    )
+
+    state = await bot.server_frontend_only_callback(
+        FakeUpdate(callback_query=FakeCallbackQuery(FakeMessage())),
+        context,
+    )
+    check("frontend-only confirm -> ASK_NAME", state == bot.ASK_NAME)
+    job = context.user_data["build_job"]
+    check(
+        "php stripped from stashed zip",
+        bot.zip_entry_names(job["data"]) == ["index.html", "style.css"],
+    )
+    check("project type re-detected static", job["project_type"] == "static")
+    check("server types cleared", job["server_types"] == [])
+
+    message = FakeMessage(text="Front App")
+    await bot.receive_name(FakeUpdate(message), context)
+    state = await bot.skip_logo(FakeUpdate(FakeMessage()), context)
+    await asyncio.sleep(0.05)
+    check("frontend-only build finalized", state == END)
+    uploads = {path: content for kind, path, content in CALLS if kind == "upload"}
+    zip_uploads = [c for p, c in uploads.items() if p.endswith(".zip")]
+    check("one zip uploaded", len(zip_uploads) == 1)
+    check(
+        "uploaded zip contains no php",
+        bot.zip_entry_names(zip_uploads[0]) == ["index.html", "style.css"],
+    )
+    config = uploaded_config()
+    check("config mode files", config["mode"] == "files")
+    check("config project type static", config["project_type"] == "static")
+
+
+async def test_python_with_templates_url_flow():
+    print("flow: python + templates -> hosting URL build")
+    install_recorders()
+    bot.check_url_reachable = lambda url, timeout=8: True
+
+    data = make_zip(
+        {
+            "app.py": "from flask import Flask",
+            "requirements.txt": "flask",
+            "templates/index.html": "<html></html>",
+        }
+    )
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("flask.zip", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("python web zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+    check(
+        "server types python",
+        context.user_data["build_job"]["server_types"] == ["python"],
+    )
+
+    message = FakeMessage(text="https://flask-app.example.com")
+    state = await bot.receive_server_url(FakeUpdate(message), context)
+    check("hosting url -> ASK_NAME", state == bot.ASK_NAME)
+
+    message = FakeMessage(text="Flask App")
+    await bot.receive_name(FakeUpdate(message), context)
+    state = await bot.skip_logo(FakeUpdate(FakeMessage()), context)
+    await asyncio.sleep(0.05)
+    config = uploaded_config()
+    check("config mode url", config["mode"] == "url")
+    check("config project type python", config["project_type"] == "python")
+    check(
+        "config url recorded",
+        config["url"] == "https://flask-app.example.com",
+    )
+
+
+async def test_node_frontend_only():
+    print("flow: node project -> frontend-only build")
+    install_recorders()
+
+    data = make_zip(
+        {
+            "package.json": "{}",
+            "server.js": "// backend",
+            "public/index.html": "<html></html>",
+            "public/app.js": "// frontend",
+        }
+    )
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("node.zip", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("node zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+
+    state = await bot.server_no_server_callback(
+        FakeUpdate(callback_query=FakeCallbackQuery(FakeMessage())),
+        context,
+    )
+    check("frontend exists -> confirm offered", state == bot.ASK_SERVER_URL)
+
+    state = await bot.server_frontend_only_callback(
+        FakeUpdate(callback_query=FakeCallbackQuery(FakeMessage())),
+        context,
+    )
+    check("frontend-only confirm -> ASK_NAME", state == bot.ASK_NAME)
+    job = context.user_data["build_job"]
+    check(
+        "backend stripped, frontend kept",
+        bot.zip_entry_names(job["data"])
+        == ["public/index.html", "public/app.js"],
+    )
+    check("project type re-detected static", job["project_type"] == "static")
+    check("web root kept", job["web_root"] == "public")
+
+    message = FakeMessage(text="Node Front")
+    await bot.receive_name(FakeUpdate(message), context)
+    state = await bot.skip_logo(FakeUpdate(FakeMessage()), context)
+    await asyncio.sleep(0.05)
+    uploads = {path: content for kind, path, content in CALLS if kind == "upload"}
+    zip_uploads = [c for p, c in uploads.items() if p.endswith(".zip")]
+    check(
+        "uploaded zip has no backend files",
+        len(zip_uploads) == 1
+        and bot.zip_entry_names(zip_uploads[0])
+        == ["public/index.html", "public/app.js"],
+    )
+    config = uploaded_config()
+    check("config mode files", config["mode"] == "files")
+    check("config project type static", config["project_type"] == "static")
+
+
+async def test_node_server_only_no_server():
+    print("flow: node server-only ZIP -> no server -> guidance")
+    install_recorders()
+
+    data = make_zip({"package.json": "{}", "server.js": "// api"})
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("api.zip", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("node server-only -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+    check(
+        "no static frontend",
+        context.user_data["build_job"]["has_static_frontend"] is False,
+    )
+
+    button_message = FakeMessage()
+    state = await bot.server_no_server_callback(
+        FakeUpdate(callback_query=FakeCallbackQuery(button_message)),
+        context,
+    )
+    check("no-server -> END", state == END)
+    check("no dispatch", CALLS == [])
+    check(
+        "node hosting options named",
+        any("Railway" in r for r in button_message.replies),
+    )
+
+
+async def test_server_give_up():
+    print("flow: give up at the frontend-only confirm")
+    install_recorders()
+
+    data = make_zip({"index.php": "x", "index.html": "y"})
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("m.zip", file_id="doc1"))
+    await bot.receive_file(FakeUpdate(message), context)
+
+    state = await bot.server_give_up_callback(
+        FakeUpdate(callback_query=FakeCallbackQuery(FakeMessage())),
+        context,
+    )
+    check("give up -> END", state == END)
+    check(
+        "give up -> no calls, no stash",
+        CALLS == [] and "build_job" not in context.user_data,
+    )
+
+
+async def test_mixed_all_server_types():
+    print("flow: php+python+node ZIP caught as server project")
+    install_recorders()
+
+    data = make_zip(
+        {
+            "package.json": "{}",
+            "app.py": "x",
+            "index.php": "x",
+            "index.html": "<html>",
+        }
+    )
+    context = make_context({"doc1": data})
+    message = FakeMessage(document=make_document("all.zip", file_id="doc1"))
+    state = await bot.receive_file(FakeUpdate(message), context)
+    check("mixed zip -> ASK_SERVER_URL", state == bot.ASK_SERVER_URL)
+    check(
+        "all server types recorded",
+        context.user_data["build_job"]["server_types"]
+        == ["php", "python", "node"],
+    )
+    edits = message.statuses[0].edits
+    check(
+        "label names all backends",
+        any("PHP + Python + Node.js" in e for e in edits),
+    )
+
+
 async def run_flow_tests():
     await test_files_flow_with_photo_logo()
     await test_skip_via_callback()
     await test_non_image_reask_then_default()
     await test_logo_document_image()
     await test_url_flow()
-    await test_server_only_zip_rejected()
+    await test_python_server_only_branch()
     await test_project_zip_detection_in_flow()
     await test_empty_name_reask()
+    await test_php_single_file_url_flow()
+    await test_php_url_unreachable_reask()
+    await test_php_only_zip_no_server()
+    await test_php_mixed_frontend_only()
+    await test_python_with_templates_url_flow()
+    await test_node_frontend_only()
+    await test_node_server_only_no_server()
+    await test_server_give_up()
+    await test_mixed_all_server_types()
 
 
 def main():
@@ -536,6 +1070,7 @@ def main():
     test_extract_url()
     test_detect_project()
     test_placeholder()
+    test_server_helpers()
     asyncio.run(run_flow_tests())
 
     print(f"\n{passed} passed, {failed} failed")

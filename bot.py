@@ -735,7 +735,11 @@ def validate_zip(data):
 # only then is anything uploaded to GitHub. All state lives in
 # context.user_data, so a bot restart mid-conversation only loses
 # the conversation itself — never a half-submitted build.
-ASK_NAME, ASK_LOGO = range(2)
+# ASK_SERVER_URL is the extra step for projects containing
+# server-side code (PHP, Python, Node.js, ...): the bot first
+# asks where the project is hosted — a backend runs on a
+# server, never inside the phone.
+ASK_NAME, ASK_LOGO, ASK_SERVER_URL = range(3)
 
 URL_PATTERN = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
@@ -945,16 +949,139 @@ def detect_project(names):
     return project_type, web_root, has_web
 
 
-def detect_zip_project(data):
-    """detect_project() for the bytes of a ZIP archive."""
+def zip_entry_names(data):
+    """Names of the non-directory entries of a ZIP archive."""
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        names = [
+        return [
             item.filename
             for item in archive.infolist()
             if not item.is_dir()
         ]
 
-    return detect_project(names)
+
+def detect_zip_project(data):
+    """detect_project() for the bytes of a ZIP archive."""
+    return detect_project(zip_entry_names(data))
+
+
+def project_server_types(names):
+    """Server runtimes present in the project, as a tuple in
+    ("php", "python", "node") order — from the same markers
+    detect_project() uses (any *.php file; requirements.txt or
+    any *.py file; package.json). detect_project() cannot
+    answer this on its own: its project_type collapses
+    everything to a single label and prefers the node/python
+    markers, which would mask the other runtimes."""
+    files = _clean_archive_names(names)
+    lower = [name.lower() for name in files]
+    basenames = [name.rsplit("/", 1)[-1] for name in lower]
+
+    found = []
+
+    if any(name.endswith(".php") for name in lower):
+        found.append("php")
+
+    if "requirements.txt" in basenames or any(
+        name.endswith(".py") for name in lower
+    ):
+        found.append("python")
+
+    if "package.json" in basenames:
+        found.append("node")
+
+    return tuple(found)
+
+
+def project_has_static_frontend(names, server_types=(), web_root=None):
+    """True when the project has a real static frontend: at
+    least one HTML page that is not a server-side file. CSS/JS
+    assets alone are not a frontend (the WebView would have no
+    page to open), and backend files — a Node server.js, a
+    Python script — never count as frontend evidence."""
+    root = (web_root or "").lower().strip("/")
+    types = tuple(server_types)
+
+    for name in _clean_archive_names(names):
+        if _is_server_file(name, types, root):
+            continue
+
+        if name.lower().endswith((".html", ".htm")):
+            return True
+
+    return False
+
+
+# Root-level JavaScript filenames that are server entrypoints
+# (only used when a project's static frontend sits at the
+# archive root, where server and frontend .js files cannot be
+# told apart by location). Only server.js qualifies: app.js,
+# main.js and index.js are at least as common as frontend
+# filenames, so dropping them could break the very frontend
+# the user asked to keep.
+_NODE_SERVER_ENTRYPOINTS = ("server.js",)
+
+
+def _is_server_file(name, server_types, web_root):
+    """True when an archive entry is server-side code/config
+    for one of the given runtimes — never a WebView asset."""
+    lowered = name.lower()
+    base = lowered.rsplit("/", 1)[-1]
+
+    if "php" in server_types and lowered.endswith(".php"):
+        return True
+
+    if "python" in server_types and (
+        lowered.endswith((".py", ".pyc"))
+        or base in ("requirements.txt", "pipfile", "pyproject.toml")
+    ):
+        return True
+
+    if "node" in server_types:
+        if base in ("package.json", "package-lock.json"):
+            return True
+
+        if lowered.endswith(".js"):
+            if web_root:
+                # Server JS lives outside the static web root
+                # in every standard layout (public/, dist/...).
+                return not lowered.startswith(web_root + "/")
+
+            # Static files at the archive root: only the
+            # well-known server entrypoint names are dropped —
+            # any other root .js file may be frontend code.
+            return (
+                "/" not in lowered
+                and base in _NODE_SERVER_ENTRYPOINTS
+            )
+
+    return False
+
+
+def strip_server_files_from_zip(data, server_types, web_root=None):
+    """Rebuild a project ZIP without any server-side files,
+    for a user-confirmed frontend-only build. The remaining
+    entries are copied byte-for-byte."""
+    root = (web_root or "").lower().strip("/")
+    buffer = io.BytesIO()
+
+    with zipfile.ZipFile(io.BytesIO(data)) as source:
+        with zipfile.ZipFile(
+            buffer, "w", zipfile.ZIP_DEFLATED
+        ) as target:
+            for item in source.infolist():
+                if item.is_dir():
+                    continue
+
+                name = item.filename.replace("\\", "/")
+
+                if _is_server_file(name, server_types, root):
+                    continue
+
+                target.writestr(
+                    item.filename, source.read(item.filename)
+                )
+
+    return buffer.getvalue()
 
 
 def build_placeholder_html(url, app_name):
@@ -991,6 +1118,130 @@ def server_only_message(filename, project_type):
         "LINK yahin bhejen — bot usi ka APK bana de ga.\n"
         "• Ya project ka frontend (HTML/CSS/JS) alag ZIP mein "
         "bhejen.\n\n"
+        "👑 AJMEER KHAN HACKER KING"
+    )
+
+
+# Seconds to wait for a hosting URL to answer before telling the
+# user the link looks dead and asking again.
+URL_CHECK_TIMEOUT = 8
+
+
+def check_url_reachable(url, timeout=URL_CHECK_TIMEOUT):
+    """Best-effort probe of a user-supplied hosting URL.
+
+    True when a server answers like a live site — a success
+    status, or an auth/forbidden response that still proves a
+    running app. False on connection/DNS/timeout failures and
+    on error pages. HEAD first (cheap); some hosts refuse HEAD,
+    so fall back to GET for those.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (AjmeerAPKBuilder)"}
+
+    for method in ("HEAD", "GET"):
+        try:
+            request = urllib.request.Request(
+                url, method=method, headers=headers
+            )
+
+            with urllib.request.urlopen(
+                request, timeout=timeout
+            ) as response:
+                return response.status < 400
+
+        except urllib.error.HTTPError as error:
+            if method == "HEAD" and error.code in (405, 501):
+                continue
+
+            return error.code in (401, 403)
+
+        except Exception:
+            if method == "HEAD":
+                continue
+
+            return False
+
+    return False
+
+
+_SERVER_TYPE_LABELS = {
+    "php": "PHP",
+    "python": "Python",
+    "node": "Node.js",
+}
+
+_SERVER_HOSTING_OPTIONS = {
+    "php": (
+        "• InfinityFree — infinityfree.com\n"
+        "• Freehostia — freehostia.com\n"
+        "• AwardSpace — awardspace.com"
+    ),
+    "python": (
+        "• PythonAnywhere — pythonanywhere.com\n"
+        "• Railway — railway.app\n"
+        "• Render — render.com"
+    ),
+    "node": (
+        "• Railway — railway.app\n"
+        "• Render — render.com\n"
+        "• Glitch — glitch.com"
+    ),
+}
+
+
+def server_type_label(server_types):
+    """Human-readable backend label, e.g. "PHP + Node.js"."""
+    return (
+        " + ".join(
+            _SERVER_TYPE_LABELS.get(kind, kind)
+            for kind in server_types
+        )
+        or "Server"
+    )
+
+
+def server_hosting_url_message(filename, project_type, server_types):
+    label = server_type_label(server_types)
+
+    return (
+        f"🖥️ {label} PROJECT MIL GAYA — EK STEP AUR\n\n"
+        f"📁 File: {filename}\n"
+        f"🔍 Detected: {project_type} ({label} backend)\n\n"
+        f"{label} code phone ke andar run nahi hota — ye "
+        "hamesha ek server (hosting) par chalta hai. Is liye "
+        "is project ka APK tabhi kaam kare ga jab app us "
+        "hosting se jude gi jahan ye project live hai.\n\n"
+        "🔗 Apne project ka LIVE LINK yahin bhejen — masalan:\n"
+        "https://myproject.example.com\n\n"
+        "Bot usi link ka APK bana de ga — app mein aap ki "
+        "website poori tarah chale gi.\n\n"
+        "Agar project abhi kahin host nahi hai, to neeche wala "
+        "button dabayen.\n\n"
+        "👑 AJMEER KHAN HACKER KING"
+    )
+
+
+def server_no_hosting_message(filename, server_types):
+    label = server_type_label(server_types)
+    options = "\n".join(
+        _SERVER_HOSTING_OPTIONS[kind]
+        for kind in server_types
+        if kind in _SERVER_HOSTING_OPTIONS
+    )
+
+    return (
+        "⚠️ BINA HOSTING KE YE APP NAHI BAN SAKTA\n\n"
+        f"📁 File: {filename}\n"
+        f"🖥️ Backend: {label}\n\n"
+        "Is project mein koi HTML/CSS/JS frontend nahi jo "
+        "phone mein chal sake, aur backend chalane ke liye "
+        "server lazmi hai. Main aap ko khaali/broken APK nahi "
+        "doon ga.\n\n"
+        "✅ Pehle project ko kisi FREE hosting par upload "
+        "karen:\n"
+        f"{options}\n\n"
+        "Hosting par project live kar ke us ka LINK yahan "
+        "bhejen — bot foran usi ka working APK bana de ga.\n\n"
         "👑 AJMEER KHAN HACKER KING"
     )
 
@@ -1099,13 +1350,57 @@ async def receive_file(
 
         if extension == ".zip":
             validate_zip(data)
-            project_type, web_root, has_web = detect_zip_project(
-                data
-            )
+            names = zip_entry_names(data)
         else:
-            project_type, web_root, has_web = detect_project(
-                [filename]
+            names = [filename]
+
+        project_type, web_root, has_web = detect_project(names)
+
+        server_types = project_server_types(names)
+
+        if server_types:
+            # Server-side code (PHP/Python/Node.js) never runs
+            # inside the phone — a files-mode build would only
+            # bundle the backend sources into the app, where the
+            # WebView cannot execute them (the user just sees a
+            # placeholder page or a dead shell). Ask where the
+            # project is hosted instead, and build through URL
+            # mode (see ASK_SERVER_URL).
+            context.user_data["build_job"] = {
+                "mode": "files",
+                "data": data,
+                "filename": filename,
+                "extension": extension,
+                "project_type": project_type,
+                "web_root": web_root,
+                "server_types": list(server_types),
+                "has_static_frontend": (
+                    project_has_static_frontend(
+                        names, server_types, web_root
+                    )
+                ),
+                "logo_attempts": 0,
+            }
+
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "❓ Mere paas server nahi hai",
+                            callback_data="server_no_server",
+                        )
+                    ]
+                ]
             )
+
+            await status.edit_text(
+                server_hosting_url_message(
+                    filename, project_type, server_types
+                ),
+                reply_markup=keyboard,
+            )
+
+            return ASK_SERVER_URL
 
         if not has_web:
             await status.edit_text(
@@ -1186,6 +1481,246 @@ async def receive_url(
     )
 
     return ASK_NAME
+
+
+async def receive_server_url(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """ASK_SERVER_URL state: the user answers with the live URL
+    of their hosted backend project. The job is converted to
+    URL mode — the built app opens the hosted site, where the
+    backend actually runs — and the normal name/logo flow
+    continues."""
+    job = context.user_data.get("build_job")
+
+    if not job:
+        await update.message.reply_text(
+            "⚠️ Session khatam ho gaya hai. Pehle apni file ya "
+            "website ka link bhejen."
+        )
+        return ConversationHandler.END
+
+    url = extract_url(update.message.text or "")
+
+    if not url:
+        await update.message.reply_text(
+            "⚠️ Ye sahi website link nahi laga.\n"
+            "Apne hosted project ka poora link bhejen, "
+            "masalan: https://example.com\n"
+            "Ya agar server nahi hai to '❓ Mere paas server nahi "
+            "hai' wala button dabayen."
+        )
+        return ASK_SERVER_URL
+
+    reachable = await asyncio.to_thread(check_url_reachable, url)
+
+    if not reachable:
+        await update.message.reply_text(
+            f"⚠️ Ye link abhi khul nahi raha: {url}\n"
+            "Check karen ke hosting live hai aur link bilkul sahi "
+            "likha hai — phir dobara bhejen.\n"
+            "Main dead link ka APK nahi banaoon ga, warna app "
+            "khaali khule gi."
+        )
+        return ASK_SERVER_URL
+
+    job["mode"] = "url"
+    job["url"] = url
+    job["filename"] = "website.html"
+    job["extension"] = ".html"
+    job["data"] = None
+
+    await update.message.reply_text(
+        f"🔗 Hosting link mil gaya: {url}\n"
+        "✅ Link live hai — app isi hosted site ko khole gi.\n\n"
+        "📝 Ab apni app ka NAAM bhejen — jo naam aap likhen ge, "
+        "app ka wahi naam hoga."
+    )
+
+    return ASK_NAME
+
+
+async def server_url_other(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    await update.message.reply_text(
+        "🔗 Hosting ka LINK text mein bhejen — masalan: "
+        "https://example.com\n"
+        "Agar server nahi hai to '❓ Mere paas server nahi hai' "
+        "wala button dabayen."
+    )
+    return ASK_SERVER_URL
+
+
+async def server_no_server_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """The user has no hosting for their backend project. When
+    the project also has a static frontend, offer a
+    clearly-warned frontend-only build; a backend-only project
+    is not built at all — the user gets free hosting options
+    instead of a broken APK."""
+    await update.callback_query.answer()
+
+    job = context.user_data.get("build_job")
+    message = update.effective_message
+
+    if not job:
+        await message.reply_text(
+            "⚠️ Session khatam ho gaya hai. File dobara bhejen."
+        )
+        return ConversationHandler.END
+
+    label = server_type_label(job.get("server_types") or [])
+
+    if job.get("has_static_frontend"):
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "✅ Frontend-only build kar do",
+                        callback_data="server_frontend_only",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "❌ Nahi, rehne do",
+                        callback_data="server_give_up",
+                    )
+                ],
+            ]
+        )
+
+        await message.reply_text(
+            "⚠️ FRONTEND-ONLY BUILD?\n\n"
+            f"Is project mein {label} backend ke saath "
+            "HTML/CSS/JS frontend bhi hai. Agar aap kahen to "
+            f"bot {label} hisse NIKAAL kar sirf frontend ka "
+            "APK bana de ga.\n\n"
+            f"⚠️ Khabardar: {label} wale features — forms, "
+            "login, database, dynamic pages — app mein KAAM "
+            "NAHI karen ge. Sirf static pages chalen ge.\n\n"
+            "Poori tarah working app ke liye behtar hai: project "
+            "ko hosting par live kar ke us ka link bhejen.",
+            reply_markup=keyboard,
+        )
+
+        return ASK_SERVER_URL
+
+    filename = job.get("filename") or "project"
+    server_types = job.get("server_types") or []
+    context.user_data.pop("build_job", None)
+
+    await message.reply_text(
+        server_no_hosting_message(filename, server_types)
+    )
+
+    return ConversationHandler.END
+
+
+async def server_frontend_only_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """Confirmed frontend-only build: strip every server-side
+    file from the project ZIP bot-side, then continue the
+    normal files flow (name -> logo -> build)."""
+    await update.callback_query.answer()
+
+    job = context.user_data.get("build_job")
+    message = update.effective_message
+
+    if not job:
+        await message.reply_text(
+            "⚠️ Session khatam ho gaya hai. File dobara bhejen."
+        )
+        return ConversationHandler.END
+
+    data = job.get("data")
+
+    if job.get("extension") != ".zip" or not data:
+        # Frontend-only is only ever offered for ZIP projects
+        # with a static frontend; anything else landing here is
+        # inconsistent — refuse rather than bundle PHP sources.
+        logger.error(
+            "frontend-only confirm for non-ZIP job: %r",
+            job.get("filename"),
+        )
+        context.user_data.pop("build_job", None)
+
+        await message.reply_text(
+            "❌ Is project ka frontend-only build nahi ho sakta. "
+            "Build rok di gayi hai — kharab APK nahi bheja jaye "
+            "ga."
+        )
+
+        return ConversationHandler.END
+
+    server_types = job.get("server_types") or []
+
+    try:
+        job["data"] = strip_server_files_from_zip(
+            data, server_types, job.get("web_root")
+        )
+
+        remaining = project_server_types(
+            zip_entry_names(job["data"])
+        )
+
+        if remaining:
+            # The strip must leave a purely static project —
+            # if any backend marker survived, refuse rather
+            # than bundle server code into the app.
+            raise ValueError(
+                f"server files survived the strip: {remaining}"
+            )
+
+        project_type, web_root, _has_web = detect_zip_project(
+            job["data"]
+        )
+        job["project_type"] = project_type
+        job["web_root"] = web_root
+        job["server_types"] = []
+    except Exception:
+        logger.exception("Could not strip server files")
+        context.user_data.pop("build_job", None)
+
+        await message.reply_text(
+            "❌ Project se server hisse alag nahi ho sake. Build "
+            "rok di gayi hai — kharab APK nahi bheja jaye ga."
+        )
+
+        return ConversationHandler.END
+
+    label = server_type_label(server_types)
+
+    await message.reply_text(
+        f"✅ Theek hai — {label} hisse nikaal diye gaye hain, "
+        "sirf frontend (HTML/CSS/JS) build hoga.\n\n"
+        "📝 Ab apni app ka NAAM bhejen — jo naam aap likhen ge, "
+        "app ka wahi naam hoga."
+    )
+
+    return ASK_NAME
+
+
+async def server_give_up_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    await update.callback_query.answer()
+    context.user_data.pop("build_job", None)
+
+    await update.effective_message.reply_text(
+        "❌ Build rok di gayi.\n"
+        "Jab project kahin host ho jaye, us ka link ya file "
+        "dobara bhejen — bot working APK bana de ga."
+    )
+
+    return ConversationHandler.END
 
 
 async def receive_name(
@@ -1609,6 +2144,28 @@ def main():
             MessageHandler(filters.Regex(URL_PATTERN), receive_url),
         ],
         states={
+            ASK_SERVER_URL: [
+                CallbackQueryHandler(
+                    server_no_server_callback,
+                    pattern=r"^server_no_server$",
+                ),
+                CallbackQueryHandler(
+                    server_frontend_only_callback,
+                    pattern=r"^server_frontend_only$",
+                ),
+                CallbackQueryHandler(
+                    server_give_up_callback,
+                    pattern=r"^server_give_up$",
+                ),
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_server_url,
+                ),
+                MessageHandler(
+                    filters.ALL & ~filters.COMMAND,
+                    server_url_other,
+                ),
+            ],
             ASK_NAME: [
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND,

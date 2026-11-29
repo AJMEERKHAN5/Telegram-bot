@@ -430,7 +430,49 @@ def test_package_name():
     check("missing applicationId line is loud", raised)
 
 
+def test_watermark():
+    print("watermark badge in the wrapper activity")
+    activity = (
+        REPO
+        / "android-wrapper/app/src/main/java/com/ajmeer/"
+        "apkbuilder/MainActivity.java"
+    ).read_text(encoding="utf-8")
+
+    check(
+        "exact watermark text present",
+        '"AJMEER KHAN APK BUILD"' in activity,
+    )
+    check(
+        "badge built by createWatermarkBadge",
+        "createWatermarkBadge" in activity,
+    )
+    check(
+        "pill styling (GradientDrawable)",
+        "GradientDrawable" in activity,
+    )
+    check(
+        "brand gold lettering",
+        "Color.rgb(212, 175, 55)" in activity,
+    )
+    check(
+        "badge floats in a FrameLayout above the WebView",
+        "FrameLayout" in activity
+        and activity.index("root.addView(")
+        < activity.index("root.addView(createWatermarkBadge())"),
+    )
+    check(
+        "badge cannot steal touches",
+        "setClickable(false)" in activity,
+    )
+    check(
+        "WEBSITE_URL patch anchor intact",
+        'WEBSITE_URL = "";' in activity
+        and 'WEBSITE_URL.startsWith("https://")' in activity,
+    )
+
+
 def main():
+    test_watermark()
     test_label_escaping()
     test_icon_generation()
     test_url_mode_https()
