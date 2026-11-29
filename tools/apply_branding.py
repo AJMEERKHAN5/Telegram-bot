@@ -7,6 +7,7 @@ input: for an input at ``builds/<job_id><ext>`` the config lives at
 
     {
       "app_name": "My App",
+      "package_name": "com.ajmeer.my_app.b<job_id>" | null,
       "icon": "builds/<job_id>.icon.png" | null,
       "mode": "files" | "url",
       "url": "https://example.com" | null,
@@ -19,6 +20,11 @@ This script runs in the GitHub Actions workflow after the
 "Prepare Android Project" step and applies, when a config exists:
 
   * app_name -> ``android:label`` in AndroidManifest.xml
+  * package_name -> ``applicationId`` in app/build.gradle, so
+                every build is a distinct app to Android and two
+                built apps install side by side. When the config
+                carries no (valid) package_name, one is derived
+                from the app name + job id instead.
   * icon     -> generated ``mipmap-*/ic_launcher.png`` files at the
                 five standard densities + ``android:icon``
   * mode=url -> MainActivity's WEBSITE_URL is patched to the given
@@ -56,6 +62,68 @@ APPLICATION_TAG_RE = re.compile(r"<application\b[^>]*>", re.DOTALL)
 
 class BrandingError(RuntimeError):
     """Raised when a required branding patch cannot be applied."""
+
+
+PACKAGE_NAME_RE = re.compile(
+    r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$"
+)
+
+APPLICATION_ID_RE = re.compile(
+    r"(applicationId\s+['\"])[^'\"]*(['\"])"
+)
+
+_PACKAGE_SEGMENT_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _package_slug(app_name):
+    """Turn an app name into one safe Android package segment:
+    lowercase ASCII letters/digits/underscores, starting with a
+    letter. Non-ASCII text (Urdu, emoji) and symbols drop out;
+    returns "" when nothing usable remains."""
+    slug = _PACKAGE_SEGMENT_CLEAN_RE.sub(
+        "_", (app_name or "").lower()
+    )
+    slug = slug.strip("_")[:20].rstrip("_")
+
+    if slug and slug[0].isdigit():
+        slug = "app_" + slug
+
+    return slug
+
+
+def make_package_name(app_name, job_id):
+    """Unique, valid Android package name for one build:
+    com.ajmeer.<name-slug>.b<job_id>. Keep in sync with bot.py,
+    which generates the name the config normally carries."""
+    slug = _package_slug(app_name) or "app"
+    suffix = (
+        re.sub(r"[^a-z0-9]", "", str(job_id).lower()) or "0"
+    )
+
+    return f"com.ajmeer.{slug}.b{suffix}"
+
+
+def patch_application_id(gradle_text, package_name):
+    """Replace the applicationId value in a build.gradle text.
+    Raises BrandingError on an invalid package name or when no
+    applicationId line exists — silently shipping the shared
+    default package again would recreate the install collision
+    this patch exists to fix."""
+    if not PACKAGE_NAME_RE.match(package_name or ""):
+        raise BrandingError(
+            f"Invalid package name {package_name!r}"
+        )
+
+    if not APPLICATION_ID_RE.search(gradle_text):
+        raise BrandingError(
+            "applicationId not found in build.gradle"
+        )
+
+    return APPLICATION_ID_RE.sub(
+        lambda m: m.group(1) + package_name + m.group(2),
+        gradle_text,
+        count=1,
+    )
 
 
 def config_path_for(archive_path):
@@ -260,10 +328,12 @@ def hoist_web_root(www_dir, web_root):
     return True
 
 
-def apply_branding(config, repo_root, app_dir):
+def apply_branding(config, repo_root, app_dir, job_id=None):
     """Apply one job config. ``repo_root`` is where builds/ and
     tools/ live (the workflow checkout); ``app_dir`` is the prepared
-    Android project (``app/`` in the workflow). Returns a list of
+    Android project (``app/`` in the workflow). ``job_id`` is the
+    build input's file stem, used to derive a unique package name
+    when the config carries none. Returns a list of
     human-readable notes about what was applied."""
     repo_root = Path(repo_root)
     app_dir = Path(app_dir)
@@ -328,6 +398,36 @@ def apply_branding(config, repo_root, app_dir):
         activity_path.write_text(activity_text, encoding="utf-8")
         notes.append(f"start URL set to {url}")
 
+    package_name = (config.get("package_name") or "").strip()
+
+    if package_name and not PACKAGE_NAME_RE.match(package_name):
+        notes.append(
+            f"WARNING: config package_name {package_name!r} is "
+            "not a valid Android package name — deriving one"
+        )
+        package_name = ""
+
+    if not package_name and job_id:
+        package_name = make_package_name(app_name, job_id)
+
+    if package_name:
+        gradle_path = app_dir / "build.gradle"
+
+        if gradle_path.is_file():
+            gradle_text = gradle_path.read_text(encoding="utf-8")
+            gradle_path.write_text(
+                patch_application_id(gradle_text, package_name),
+                encoding="utf-8",
+            )
+            notes.append(
+                f"applicationId set to {package_name}"
+            )
+        else:
+            notes.append(
+                f"WARNING: {gradle_path} not found — "
+                "applicationId not patched"
+            )
+
     manifest_path.write_text(manifest_text, encoding="utf-8")
 
     return notes
@@ -371,7 +471,11 @@ def main(argv=None):
         )
         return 0
 
-    notes = apply_branding(config, repo_root, app_dir)
+    job_id = Path(os.path.splitext(archive_path)[0]).name
+
+    notes = apply_branding(
+        config, repo_root, app_dir, job_id=job_id
+    )
 
     for note in notes:
         print(f"apply_branding: {note}")

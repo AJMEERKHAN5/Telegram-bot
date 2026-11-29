@@ -49,6 +49,10 @@ def make_project(root):
     (main_dir / "assets" / "www").mkdir(parents=True)
 
     shutil.copy(
+        REPO / "android-wrapper/app/build.gradle",
+        app / "build.gradle",
+    )
+    shutil.copy(
         REPO
         / "android-wrapper/app/src/main/AndroidManifest.xml",
         main_dir / "AndroidManifest.xml",
@@ -326,6 +330,106 @@ def test_config_file_roundtrip():
         )
 
 
+def test_package_name():
+    print("package name / applicationId")
+    with tempfile.TemporaryDirectory() as tmp:
+        root, app = make_project(tmp)
+        config = {
+            "app_name": "My Test App",
+            "package_name": "com.ajmeer.my_test_app.b5bd5bbb0aac0",
+            "mode": "files",
+            "icon": None,
+        }
+        branding.apply_branding(config, root, app)
+
+        gradle = (app / "build.gradle").read_text(encoding="utf-8")
+        check(
+            "applicationId replaced from config",
+            "applicationId 'com.ajmeer.my_test_app.b5bd5bbb0aac0'"
+            in gradle,
+        )
+        check(
+            "shared default package gone",
+            "applicationId 'com.ajmeer.apkbuilder'" not in gradle,
+        )
+        check(
+            "namespace untouched",
+            "namespace 'com.ajmeer.apkbuilder'" in gradle,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, app = make_project(tmp)
+        config = {"app_name": "My Test App", "mode": "files"}
+        branding.apply_branding(
+            config, root, app, job_id="abc123def456"
+        )
+
+        gradle = (app / "build.gradle").read_text(encoding="utf-8")
+        check(
+            "package derived from app name + job id",
+            "applicationId 'com.ajmeer.my_test_app.babc123def456'"
+            in gradle,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, app = make_project(tmp)
+        config = {
+            "app_name": "My Test App",
+            "package_name": "Not A Valid Package!",
+            "mode": "files",
+        }
+        branding.apply_branding(
+            config, root, app, job_id="abc123def456"
+        )
+
+        gradle = (app / "build.gradle").read_text(encoding="utf-8")
+        check(
+            "invalid config package falls back to derived",
+            "applicationId 'com.ajmeer.my_test_app.babc123def456'"
+            in gradle,
+        )
+
+    check(
+        "same name, different jobs -> different packages",
+        branding.make_package_name("My App", "aaaaaaaaaaaa")
+        != branding.make_package_name("My App", "bbbbbbbbbbbb"),
+    )
+    check(
+        "urdu-only name still valid",
+        branding.make_package_name("میری ایپ", "5bd5bbb0aac0")
+        == "com.ajmeer.app.b5bd5bbb0aac0",
+    )
+    check(
+        "digit-leading name gets letter prefix",
+        branding.make_package_name("123 Go!", "5bd5bbb0aac0")
+        == "com.ajmeer.app_123_go.b5bd5bbb0aac0",
+    )
+    check(
+        "generated names match the Android package pattern",
+        all(
+            branding.PACKAGE_NAME_RE.match(
+                branding.make_package_name(name, "5bd5bbb0aac0")
+            )
+            for name in (
+                "My Test App",
+                "میری ایپ",
+                "123 Go!",
+                "!!!",
+                "UPPER Case App",
+            )
+        ),
+    )
+
+    try:
+        branding.patch_application_id(
+            "android { }", "com.ajmeer.x.b123"
+        )
+        raised = False
+    except branding.BrandingError:
+        raised = True
+    check("missing applicationId line is loud", raised)
+
+
 def main():
     test_label_escaping()
     test_icon_generation()
@@ -336,6 +440,7 @@ def main():
     test_no_config_is_noop()
     test_url_patch_failure_is_loud()
     test_config_file_roundtrip()
+    test_package_name()
 
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0

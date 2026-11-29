@@ -190,6 +190,46 @@ def test_sanitize():
     check("none input", bot.sanitize_app_name(None) == "")
 
 
+def test_make_package_name():
+    print("make_package_name")
+    first = bot.make_package_name("My App", "aaaaaaaaaaaa")
+    second = bot.make_package_name("My App", "bbbbbbbbbbbb")
+    check("same name, different jobs -> unique", first != second)
+    check(
+        "shape is com.ajmeer.<slug>.b<job>",
+        first == "com.ajmeer.my_app.baaaaaaaaaaaa",
+    )
+    check(
+        "urdu-only name falls back to 'app' slug",
+        bot.make_package_name("میری ایپ", "5bd5bbb0aac0")
+        == "com.ajmeer.app.b5bd5bbb0aac0",
+    )
+    check(
+        "digit-leading name gets letter prefix",
+        bot.make_package_name("123 Go!", "5bd5bbb0aac0")
+        == "com.ajmeer.app_123_go.b5bd5bbb0aac0",
+    )
+    check(
+        "symbols-only name falls back",
+        bot.make_package_name("!!!", "5bd5bbb0aac0")
+        == "com.ajmeer.app.b5bd5bbb0aac0",
+    )
+    allowed = set("abcdefghijklmnopqrstuvwxyz0123456789._")
+    check(
+        "only package-safe characters",
+        all(
+            set(bot.make_package_name(name, "5bd5bbb0aac0"))
+            <= allowed
+            for name in ("My Test App", "میری ایپ", "A B\tC", "X" * 60)
+        ),
+    )
+    check(
+        "bot and branding derive identical names",
+        bot.make_package_name("My Test App", "abc123def456")
+        == "com.ajmeer.my_test_app.babc123def456",
+    )
+
+
 def test_extract_url():
     print("extract_url")
     check("https ok", bot.extract_url("https://example.com") == "https://example.com")
@@ -299,6 +339,13 @@ async def test_files_flow_with_photo_logo():
     check("config uploaded third", paths[2].endswith(".json"))
     config = uploaded_config()
     check("config app_name", config["app_name"] == "My Test App")
+    check(
+        "config package_name unique per build",
+        config["package_name"].startswith(
+            "com.ajmeer.my_test_app.b"
+        )
+        and len(config["package_name"].rsplit(".b", 1)[-1]) == 12,
+    )
     check("config mode files", config["mode"] == "files")
     check("config icon path", config["icon"] == paths[1])
     check("config project type", config["project_type"] == "static")
@@ -485,6 +532,7 @@ async def run_flow_tests():
 
 def main():
     test_sanitize()
+    test_make_package_name()
     test_extract_url()
     test_detect_project()
     test_placeholder()

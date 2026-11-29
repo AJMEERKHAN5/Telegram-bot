@@ -773,6 +773,41 @@ def sanitize_app_name(raw):
     return name[:APP_NAME_MAX_LENGTH].strip()
 
 
+_PACKAGE_SEGMENT_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _package_slug(app_name):
+    """Turn an app name into one safe Android package segment:
+    lowercase ASCII letters/digits/underscores, starting with a
+    letter. Non-ASCII text (Urdu, emoji) and symbols drop out;
+    returns "" when nothing usable remains."""
+    slug = _PACKAGE_SEGMENT_CLEAN_RE.sub(
+        "_", (app_name or "").lower()
+    )
+    slug = slug.strip("_")[:20].rstrip("_")
+
+    if slug and slug[0].isdigit():
+        slug = "app_" + slug
+
+    return slug
+
+
+def make_package_name(app_name, job_id):
+    """Unique, valid Android package name for one build:
+    com.ajmeer.<name-slug>.b<job_id>. The job id suffix (12 hex
+    chars, prefixed with 'b' so the segment starts with a letter)
+    makes every build a different app to Android, so two built
+    apps install side by side instead of colliding as "updates"
+    of each other. Keep in sync with tools/apply_branding.py,
+    which derives the same name when a config lacks one."""
+    slug = _package_slug(app_name) or "app"
+    suffix = (
+        re.sub(r"[^a-z0-9]", "", str(job_id).lower()) or "0"
+    )
+
+    return f"com.ajmeer.{slug}.b{suffix}"
+
+
 def extract_url(text):
     """Return the URL when a message is exactly one http/https
     website link with a real host, else None."""
@@ -1389,6 +1424,7 @@ async def finalize_build(
 
     app_name = job.get("app_name") or "My App"
     job_id = uuid.uuid4().hex[:12]
+    package_name = make_package_name(app_name, job_id)
     mode = job.get("mode", "files")
 
     if mode == "url":
@@ -1406,6 +1442,7 @@ async def finalize_build(
 
     config = {
         "app_name": app_name,
+        "package_name": package_name,
         "icon": icon_path,
         "mode": mode,
         "url": job.get("url"),
@@ -1460,6 +1497,7 @@ async def finalize_build(
             "✅ BUILD STARTED SUCCESSFULLY!\n\n"
             f"🆔 Build ID: {job_id}\n"
             f"🏷️ App name: {app_name}\n"
+            f"📦 Package: {package_name}\n"
             f"📁 Source: {source_filename}\n\n"
             "⚙️ Your APK is being compiled.\n"
             "📲 Build مکمل ہوتے ہی APK اسی چیٹ میں بھیج دیا جائے گا — "
