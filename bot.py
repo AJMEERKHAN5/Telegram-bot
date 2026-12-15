@@ -2762,7 +2762,24 @@ def main():
 
     logger.info("Ajmeer APK Builder started.")
 
-    app.run_polling()
+    # Hosting mode: polling (default, always-on server) or
+    # webhook (free web hosts that sleep, e.g. Render Free).
+    # Webhook mode needs WEBHOOK_URL=https://<host> and PORT
+    # (Render sets PORT automatically). WEBHOOK_SECRET is
+    # optional but recommended; Telegram sends it back in the
+    # X-Telegram-Bot-Api-Secret-Token header.
+    if os.getenv("BOT_MODE", "polling").lower() == "webhook":
+        webhook_url = os.environ["WEBHOOK_URL"].rstrip("/")
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=int(os.getenv("PORT", "10000")),
+            url_path="webhook",
+            webhook_url=f"{webhook_url}/webhook",
+            secret_token=os.getenv("WEBHOOK_SECRET") or None,
+            drop_pending_updates=False,
+        )
+    else:
+        app.run_polling()
 
 
 

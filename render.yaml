@@ -1,0 +1,31 @@
+# Render Free web service for the Ajmeer APK Builder bot.
+# Free plan: no card, spins down after 15 min without inbound
+# traffic, ~1 min wake, 750 instance-hours/month per workspace.
+# Secrets are set in the Render dashboard, never in this file.
+services:
+  - type: web
+    name: ajmeer-apk-builder-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_MODE
+        value: webhook
+      - key: PYTHON_VERSION
+        value: "3.13.0"
+      - key: BOT_TOKEN
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_OWNER
+        value: AJMEERKHAN5
+      - key: GITHUB_REPO
+        value: Telegram-bot
+      - key: GITHUB_BRANCH
+        value: main
+      # Set after first deploy to https://<service>.onrender.com
+      - key: WEBHOOK_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
