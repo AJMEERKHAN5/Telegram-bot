@@ -22,11 +22,13 @@ from telegram import (
 )
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ConversationHandler,
     MessageHandler,
     ContextTypes,
+    TypeHandler,
     filters,
 )
 
@@ -99,6 +101,172 @@ logger = logging.getLogger(__name__)
 
 def authorized(user_id):
     return not ALLOWED_USERS or user_id in ALLOWED_USERS
+
+
+# ==========================================
+# FORCE-JOIN GATE (owner order 2026-12-15)
+# Every new user must join ALL four channels before the bot
+# activates. Until then nothing is processed (no APK builds).
+# The bot must be an ADMIN in each channel, otherwise Telegram
+# refuses getChatMember ("member list is inaccessible") and
+# every non-owner user stays locked with a clear message.
+# ==========================================
+
+OWNER_USER_ID = 8294672994
+
+FORCE_JOIN_CHANNELS = (
+    (-1004302707726, "Free App Explorer", "https://t.me/Ajmeerkhan12"),
+    (-1005924233086, "Article Hacking Course",
+     "https://t.me/ModAPKUpdatesPK"),
+    (-1006067300063, "Web Tool Hub", "https://t.me/WobToolHub"),
+    (-1005893154710, "Cartoon Prompt Factory",
+     "https://t.me/CartoonPromptFactory"),
+)
+
+JOINED_STATUSES = {"creator", "administrator", "member"}
+MEMBERSHIP_CACHE_TTL = 60  # seconds
+_membership_cache = {}
+
+
+async def check_membership(bot, user_id, force=False):
+    """Return (joined_all, missing_channels, had_error).
+
+    missing_channels is a list of (chat_id, name, url) tuples the
+    user has not joined. had_error is True when Telegram refused
+    a check (usually: this bot is not an admin in that channel).
+    """
+    if user_id == OWNER_USER_ID:
+        return True, [], False
+
+    now = time.time()
+    cached = _membership_cache.get(user_id)
+    if not force and cached and now - cached[0] < MEMBERSHIP_CACHE_TTL:
+        return cached[1]
+
+    missing = []
+    had_error = False
+    for chat_id, name, url in FORCE_JOIN_CHANNELS:
+        try:
+            member = await bot.get_chat_member(chat_id, user_id)
+        except Exception as error:
+            had_error = True
+            logger.warning(
+                "Force-join check failed for channel %s user %s: %s",
+                chat_id, user_id, error,
+            )
+            missing.append((chat_id, name, url))
+            continue
+        status = getattr(member, "status", "")
+        joined = status in JOINED_STATUSES or (
+            status == "restricted"
+            and bool(getattr(member, "is_member", False))
+        )
+        if not joined:
+            missing.append((chat_id, name, url))
+
+    result = (not missing, missing, had_error)
+    _membership_cache[user_id] = (now, result)
+    return result
+
+
+def force_join_keyboard(missing):
+    rows = []
+    for index, (_chat_id, name, url) in enumerate(
+        FORCE_JOIN_CHANNELS, start=1
+    ):
+        rows.append([
+            InlineKeyboardButton(
+                f"📢 Join Channel {index} — {name}", url=url
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            "✅ I Joined — Check", callback_data="check_join"
+        )
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def force_join_text(missing, had_error=False):
+    lines = [
+        "👑 AJMEER KHAN — THE DIGITAL MIND",
+        "",
+        "🔒 Bot Locked — Join Our Channels First!",
+        "",
+        "To activate this APK Builder bot, join ALL 4 official "
+        "channels below, then tap ✅ I Joined — Check.",
+        "",
+    ]
+    if missing:
+        lines.append("Still to join:")
+        for _chat_id, name, _url in missing:
+            lines.append(f"• {name}")
+        lines.append("")
+    if had_error:
+        lines.append(
+            "⚠️ Membership could not be verified right now. "
+            "Please join all channels and tap Check again in a "
+            "moment."
+        )
+        lines.append("")
+    lines.append("Without joining, the bot will not work.")
+    return "\n".join(lines)
+
+
+async def force_join_gate(update, context):
+    """Runs before every other handler (group -1).
+
+    Non-joined users get the join buttons and nothing else is
+    processed. The owner always passes. Private chats only.
+    """
+    user = update.effective_user
+    chat = update.effective_chat
+    if user is None or chat is None or chat.type != "private":
+        return
+    if user.id == OWNER_USER_ID:
+        return
+
+    query = update.callback_query
+    if query is not None and query.data == "check_join":
+        joined, missing, had_error = await check_membership(
+            context.bot, user.id, force=True
+        )
+        if joined:
+            await query.answer("✅ Verified! Welcome!")
+            await query.message.edit_text(
+                "✅ All channels joined — bot activated!\n\n"
+                "👑 AJMEER KHAN — THE DIGITAL MIND\n\n"
+                "Send your HTML / PHP / ZIP project file, or a "
+                "website link, and I will build your APK."
+            )
+        else:
+            await query.answer(
+                "❌ Not joined yet. Join all 4 channels first.",
+                show_alert=True,
+            )
+            try:
+                await query.message.edit_text(
+                    force_join_text(missing, had_error),
+                    reply_markup=force_join_keyboard(missing),
+                )
+            except Exception:
+                pass
+        raise ApplicationHandlerStop
+
+    joined, missing, had_error = await check_membership(
+        context.bot, user.id
+    )
+    if joined:
+        return
+
+    message = update.effective_message
+    if message is not None:
+        await message.reply_text(
+            force_join_text(missing, had_error),
+            reply_markup=force_join_keyboard(missing),
+        )
+    raise ApplicationHandlerStop
+
 
 
 def github_request(method, endpoint, data=None):
@@ -1590,7 +1758,7 @@ def server_no_hosting_message(filename, server_types):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "🚀 AJMEER KHAN HACKER KING\n\n"
         "Welcome to Automatic APK Builder!\n\n"
         "📤 Send an HTML, PHP or ZIP project — kisi bhi type ka "
@@ -2506,6 +2674,12 @@ def main():
         .token(BOT_TOKEN)
         .post_init(recover_pending_deliveries)
         .build()
+    )
+
+    # Force-join gate first: non-joined users never reach
+    # any command, file handler or build step.
+    app.add_handler(
+        TypeHandler(Update, force_join_gate), group=-1
     )
 
     app.add_handler(CommandHandler("help", help_command))
